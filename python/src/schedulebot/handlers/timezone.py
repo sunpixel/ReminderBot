@@ -2,122 +2,102 @@
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from aiogram import F, Router
-from aiogram.filters import Command
-from aiogram.types import CallbackQuery, Message
+from telegram import Update
+from telegram.ext import ContextTypes
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..i18n import t
 from ..keyboards import decode_callback, timezone_shortlist
+from ..models import User
 from ..timezone import resolve_city
 from ..wizard import WizardStore
-from . import ensure_user
-
-router = Router(name="timezone")
+from . import ensure_user, with_session
 
 WIZARD_KIND = "timezone"
 MAX_INVALID_TRIES = 3
 
 
-def _reply_target(callback: CallbackQuery) -> Message:
-    """CallbackQuery and Message both support .answer; return the message
-    we should attach keyboards to."""
-    assert callback.message is not None
-    return callback.message
+async def prompt_timezone(update: Update, user: User) -> None:
+    """Show the shortlist; the search button starts the city-input step."""
+    if update.effective_message is not None:
+        await update.effective_message.reply_text(
+            t(user.language or "en", "pick_timezone"),
+            reply_markup=timezone_shortlist(),
+        )
 
 
-async def prompt_timezone(target, session: AsyncSession, user) -> None:
-    """Show the timezone shortlist; start the awaiting-city wizard step."""
-    lang = user.language or "en"
-    msg = _reply_target(target) if isinstance(target, CallbackQuery) else target
-    await msg.answer(t(lang, "pick_timezone"), reply_markup=timezone_shortlist())
-
-
-@router.callback_query(F.data.startswith("tz:"))
+@with_session
 async def cb_timezone(
-    callback: CallbackQuery, session: AsyncSession, wizards: WizardStore
-):
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+    session: AsyncSession, wizards: WizardStore,
+) -> None:
+    callback = update.callback_query
     decoded = decode_callback(callback.data)
-    if decoded is None:
+    if decoded is None or update.effective_message is None:
         await callback.answer()
         return
-    _, value = decoded
-
-    user = await ensure_user(session, callback.from_user.id)
+    value = decoded[1]
+    user = await ensure_user(session, update.effective_user.id)
     lang = user.language or "en"
-
     if value == "pick":
-        # "type your city" button: ask for free text.
-        wizards.start(callback.from_user.id, WIZARD_KIND, {"fails": 0})
-        wizards.update(callback.from_user.id, step="awaiting_city")
+        wizards.start(user.telegram_id, WIZARD_KIND, {"fails": 0})
+        wizards.update(user.telegram_id, step="awaiting_city")
         await callback.answer()
-        if callback.message is not None:
-            await callback.message.answer(t(lang, "type_city_prompt"))
+        await update.effective_message.reply_text(t(lang, "type_city_prompt"))
         return
-
-    # A concrete IANA zone was tapped.
     try:
         ZoneInfo(value)
     except (ZoneInfoNotFoundError, ValueError):
         await callback.answer(t(lang, "timezone_invalid"), show_alert=True)
         return
-
     user.timezone = value
     await session.commit()
-    wizards.cancel(callback.from_user.id)
+    wizards.cancel(user.telegram_id)
     await callback.answer()
-
-    await callback.message.answer(t(lang, "timezone_saved", timezone=value))
+    await update.effective_message.reply_text(t(lang, "timezone_saved", timezone=value))
     from .start import finish_onboarding
 
-    await finish_onboarding(callback, session, user)
+    await finish_onboarding(update, user)
 
 
-@router.message(Command("timezone"))
+@with_session
 async def cmd_timezone(
-    message: Message, session: AsyncSession, wizards: WizardStore
-):
-    user = await ensure_user(session, message.from_user.id)
-    wizards.cancel(message.from_user.id)
-    await prompt_timezone(message, session, user)
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+    session: AsyncSession, wizards: WizardStore,
+) -> None:
+    user = await ensure_user(session, update.effective_user.id)
+    wizards.cancel(user.telegram_id)
+    await prompt_timezone(update, user)
 
 
-@router.message(F.text & ~F.text.startswith("/"))
+@with_session
 async def msg_city(
-    message: Message, session: AsyncSession, wizards: WizardStore
-):
-    """Free-text city input while the timezone wizard is active."""
-    st = wizards.get(message.from_user.id)
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+    session: AsyncSession, wizards: WizardStore,
+) -> None:
+    st = wizards.get(update.effective_user.id)
     if st is None or st.kind != WIZARD_KIND or st.step != "awaiting_city":
-        return  # not our flow — let later routers handle it
-
-    user = await ensure_user(session, message.from_user.id)
+        return
+    user = await ensure_user(session, update.effective_user.id)
     lang = user.language or "en"
-
+    message = update.effective_message
     zone = resolve_city(message.text or "")
     if zone is None:
         fails = int(st.data.get("fails", 0)) + 1
+        wizards.update(user.telegram_id, fails=0 if fails >= MAX_INVALID_TRIES else fails)
+        await message.reply_text(t(lang, "timezone_invalid"))
         if fails >= MAX_INVALID_TRIES:
-            wizards.update(message.from_user.id, fails=0)
-            await message.answer(t(lang, "timezone_invalid"))
-            await message.answer(
-                t(lang, "pick_timezone"), reply_markup=timezone_shortlist()
-            )
-        else:
-            wizards.update(message.from_user.id, fails=fails)
-            await message.answer(t(lang, "timezone_invalid"))
+            await prompt_timezone(update, user)
         return
-
     try:
         ZoneInfo(zone)
     except (ZoneInfoNotFoundError, ValueError):
-        await message.answer(t(lang, "timezone_invalid"))
+        await message.reply_text(t(lang, "timezone_invalid"))
         return
-
     user.timezone = zone
     await session.commit()
-    wizards.cancel(message.from_user.id)
-    await message.answer(t(lang, "timezone_saved", timezone=zone))
+    wizards.cancel(user.telegram_id)
+    await message.reply_text(t(lang, "timezone_saved", timezone=zone))
     from .start import finish_onboarding
 
-    await finish_onboarding(message, session, user)
+    await finish_onboarding(update, user)

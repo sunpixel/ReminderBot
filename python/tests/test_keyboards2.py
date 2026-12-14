@@ -10,7 +10,7 @@ The create flow is a *hybrid* (design doc § Event creation):
      then a confirm card and the actual DB save.
 
 Pure step logic (what to ask next, what the buttons do, what gets
-inserted) lives in handlers.create as plain functions; the aiogram
+inserted) lives in handlers.create as plain functions; the Telegram
 handlers are thin shells. This file tests:
   - keyboards.month_grid: layout, disabled past days, callback data
     under 64 bytes;

@@ -1,64 +1,52 @@
 """Settings menu: change language or timezone after onboarding."""
 
-from aiogram import F, Router
-from aiogram.filters import Command
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..i18n import t
-from ..keyboards import decode_callback
+from ..keyboards import decode_callback, language_picker
 from ..wizard import WizardStore
-from . import ensure_user
-
-router = Router(name="settings")
+from . import ensure_user, with_session
+from .timezone import prompt_timezone
 
 
 def settings_menu(lang: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=t(lang, "settings_language"),
-                                  callback_data="open:lang")],
-            [InlineKeyboardButton(text=t(lang, "settings_timezone"),
-                                  callback_data="open:tz")],
-        ]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(t(lang, "settings_language"), callback_data="open:lang")],
+        [InlineKeyboardButton(t(lang, "settings_timezone"), callback_data="open:tz")],
+    ])
+
+
+@with_session
+async def cmd_settings(
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+    session: AsyncSession, wizards: WizardStore,
+) -> None:
+    user = await ensure_user(session, update.effective_user.id)
+    lang = user.language or "en"
+    await update.effective_message.reply_text(
+        t(lang, "settings_title"), reply_markup=settings_menu(lang)
     )
 
 
-@router.message(Command("settings"))
-async def cmd_settings(
-    message: Message, session: AsyncSession, wizards: WizardStore
-):
-    user = await ensure_user(session, message.from_user.id)
-    lang = user.language or "en"
-    await message.answer(t(lang, "settings_title"), reply_markup=settings_menu(lang))
-
-
-@router.callback_query(F.data.startswith("open:"))
+@with_session
 async def cb_open(
-    callback: CallbackQuery, session: AsyncSession, wizards: WizardStore
-):
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+    session: AsyncSession, wizards: WizardStore,
+) -> None:
+    callback = update.callback_query
     decoded = decode_callback(callback.data)
-    if decoded is None or callback.message is None:
-        await callback.answer()
+    await callback.answer()
+    if decoded is None or update.effective_message is None:
         return
-    _, what = decoded
-
-    user = await ensure_user(session, callback.from_user.id)
+    user = await ensure_user(session, update.effective_user.id)
     lang = user.language or "en"
-
-    if what == "lang":
-        from ..keyboards import language_picker
-
-        await callback.answer()
-        await callback.message.answer(t(lang, "pick_language"),
-                                      reply_markup=language_picker())
-    elif what == "tz":
-        from .timezone import prompt_timezone
-
-        await callback.answer()
-        await prompt_timezone(callback, session, user)
+    if decoded[1] == "lang":
+        wizards.cancel(user.telegram_id)
+        await update.effective_message.reply_text(
+            t(lang, "pick_language"), reply_markup=language_picker()
+        )
+    elif decoded[1] == "tz":
+        wizards.cancel(user.telegram_id)
+        await prompt_timezone(update, user)

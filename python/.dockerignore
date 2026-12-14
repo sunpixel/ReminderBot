@@ -1,0 +1,25 @@
+# Git context and local development files
+.git
+.gitignore
+.vscode
+.pytest_cache
+.venv
+__pycache__
+*.pyc
+
+# Secrets and local databases
+.env
+*.sqlite3
+*.sqlite3-*
+
+# Test and build artifacts
+htmlcov
+.coverage
+dist
+build
+*.egg-info
+
+# Documentation and tests are not needed in the runtime image
+tests
+README.md
+requirements-dev.txt

@@ -1,7 +1,6 @@
 """Keyboard builders shared across handlers."""
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton
-from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 from .i18n import SUPPORTED_LANGUAGES
 
@@ -22,40 +21,33 @@ TIMEZONE_SHORTLIST = [
 
 
 def language_picker() -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    for code, label in SUPPORTED_LANGUAGES.items():
-        builder.button(text=label, callback_data=f"lang:{code}")
-    builder.adjust(1)
-    return builder.as_markup()
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data=f"lang:{code}")]
+        for code, label in SUPPORTED_LANGUAGES.items()
+    ])
 
 
 def timezone_shortlist() -> InlineKeyboardMarkup:
-    """~12 common IANA zones, 2 per row, plus a 'type city' hint button."""
-    builder = InlineKeyboardBuilder()
-    for zone in TIMEZONE_SHORTLIST:
-        builder.button(text=zone, callback_data=f"tz:{zone}")
-    builder.button(text="🔎", callback_data="tz:pick")
-    builder.adjust(2)
-    return builder.as_markup()
+    """Common IANA zones, two per row, followed by a city-search button."""
+    buttons = [InlineKeyboardButton(zone, callback_data=f"tz:{zone}")
+               for zone in TIMEZONE_SHORTLIST]
+    buttons.append(InlineKeyboardButton("🔎", callback_data="tz:pick"))
+    return InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
 
 
 def main_menu(lang: str) -> ReplyKeyboardMarkup:
     from .i18n import t
 
-    builder = ReplyKeyboardBuilder()
-    builder.button(text=t(lang, "menu_create_event"))
-    builder.button(text=t(lang, "menu_my_events"))
-    builder.button(text=t(lang, "menu_settings"))
-    builder.adjust(2, 1)
-    return builder.as_markup(resize_keyboard=True)
+    return ReplyKeyboardMarkup([
+        [t(lang, "menu_create_event"), t(lang, "menu_my_events")],
+        [t(lang, "menu_settings")],
+    ], resize_keyboard=True)
 
 
-def cancel_keyboard() -> ReplyKeyboardMarkup:
+def cancel_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     from .i18n import t
 
-    builder = ReplyKeyboardBuilder()
-    builder.button(text=t("en", "btn_cancel"))
-    return builder.as_markup(resize_keyboard=True)
+    return ReplyKeyboardMarkup([[t(lang, "btn_cancel")]], resize_keyboard=True)
 
 
 # --- callback-data encode/decode -------------------------------------------

@@ -1,0 +1,18 @@
+services:
+  schedulebot:
+    build:
+      context: .
+    image: schedulebot:local
+    env_file:
+      - .env
+    environment:
+      # An absolute path is required so SQLite writes to the mounted volume.
+      DB_PATH: /data/schedule.sqlite3
+    volumes:
+      - schedulebot-data:/data
+    restart: unless-stopped
+    init: true
+
+volumes:
+  schedulebot-data:
+    name: schedulebot-data

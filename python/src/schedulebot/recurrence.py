@@ -1,4 +1,4 @@
-"""Pure occurrence engine: DST-safe recurrence, no DB or aiogram imports.
+"""Pure occurrence engine: DST-safe recurrence, no DB or Telegram framework imports.
 
 All datetimes are timezone-aware. Occurrences are anchored to the user's
 local wall-clock time (time_of_day) and recomputed per occurrence via

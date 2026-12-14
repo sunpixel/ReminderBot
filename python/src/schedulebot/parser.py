@@ -1,6 +1,6 @@
 """Rule-based natural-language parser for event input (EN/RU/ES).
 
-Pure module: no aiogram, no DB. `parse_event_input` turns free text like
+Pure module: no Telegram framework, no DB. `parse_event_input` turns free text like
 "dentist friday 14:30" / "к врачу пятница 14:30" / "dentista viernes 14:30"
 into a `ParseResult` with a title, a naive local fire time and a list of
 missing pieces the wizard can ask about.

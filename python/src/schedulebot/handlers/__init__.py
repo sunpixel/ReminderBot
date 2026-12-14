@@ -1,10 +1,13 @@
-"""Handler routers + shared DB helpers."""
+"""Shared database helpers and per-update dependency scope."""
+
+from datetime import datetime, timezone as utc_timezone
+from functools import wraps
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from telegram import Update
+from telegram.ext import ContextTypes
 
 from ..models import User
-
-__all__ = ["ensure_user", "get_user", "start_router", "timezone_router", "settings_router"]
 
 
 async def get_user(session: AsyncSession, telegram_id: int) -> User | None:
@@ -21,12 +24,19 @@ async def ensure_user(session: AsyncSession, telegram_id: int) -> User:
     return user
 
 
-def _lazy_routers():
-    from .settings import router as settings_router
-    from .start import router as start_router
-    from .timezone import router as timezone_router
+def with_session(handler):
+    """Open an isolated session for a native PTB update callback.
 
-    return start_router, timezone_router, settings_router
+    Sessions are closed (and uncommitted work rolled back) even when a
+    handler fails. Never store a live session in shared application data.
+    """
+    @wraps(handler)
+    async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user is None:
+            return
+        wizards = context.bot_data["wizards"]
+        wizards.expire_stale(datetime.now(utc_timezone.utc))
+        async with context.bot_data["sessions"]() as session:
+            return await handler(update, context, session, wizards)
 
-
-start_router, timezone_router, settings_router = _lazy_routers()
+    return callback
