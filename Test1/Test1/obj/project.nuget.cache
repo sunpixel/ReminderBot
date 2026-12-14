@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "dgSpecHash": "TeM8sDjH3Qc=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\SunPixel\\Desktop\\Programming\\VS\\Bots\\TG\\Test1\\Test1\\Test1.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\SunPixel\\.nuget\\packages\\microsoft.extensions.dependencyinjection.abstractions\\8.0.0\\microsoft.extensions.dependencyinjection.abstractions.8.0.0.nupkg.sha512",
+    "C:\\Users\\SunPixel\\.nuget\\packages\\microsoft.extensions.options\\8.0.0\\microsoft.extensions.options.8.0.0.nupkg.sha512",
+    "C:\\Users\\SunPixel\\.nuget\\packages\\microsoft.extensions.primitives\\8.0.0\\microsoft.extensions.primitives.8.0.0.nupkg.sha512",
+    "C:\\Users\\SunPixel\\.nuget\\packages\\telegram.bot\\22.10.2.1\\telegram.bot.22.10.2.1.nupkg.sha512"
+  ],
+  "logs": []
+}
