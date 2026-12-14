@@ -22,8 +22,9 @@ class User(Base):
     __tablename__ = "users"
 
     telegram_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    language: Mapped[str] = mapped_column(String(2), default="en")
-    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+    # NULL until chosen during onboarding (language picker / timezone flow).
+    language: Mapped[str | None] = mapped_column(String(2), default=None)
+    timezone: Mapped[str | None] = mapped_column(String(64), default=None)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc)
     )

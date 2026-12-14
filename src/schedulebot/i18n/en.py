@@ -23,6 +23,9 @@ STRINGS: dict[str, str] = {
     ),
     # main menu / wizard
     "menu_main": "🏠 Main menu. What would you like to do?",
+    "menu_create_event": "➕ Create event",
+    "menu_my_events": "📚 My events",
+    "menu_settings": "⚙️ Settings",
     "event_title_prompt": (
         "📝 Great! What's the event about? Send me a short title "
         "(e.g. “Dentist”, “Party 🎉”):"
