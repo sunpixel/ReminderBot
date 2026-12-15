@@ -2,6 +2,7 @@
 
 _STRINGS = {
     "en": {
+        "home": "🏠 Home / Cancel",
         "create_mode": "Create an event: choose guided setup, or send a description such as ‘Dentist tomorrow at 15:00’.",
         "guided": "Step by step", "free_text": "Write a description",
         "description": "Send an event description, e.g. Dentist tomorrow at 15:00.",
@@ -19,6 +20,7 @@ _STRINGS = {
         "saved": "✅ Event saved.", "deleted": "✅ Event deleted.",
     },
     "ru": {
+        "home": "🏠 Главная / Отмена",
         "create_mode": "Создайте событие пошагово или отправьте описание, например: «Стоматолог завтра в 15:00».",
         "guided": "Пошагово", "free_text": "Написать описание",
         "description": "Отправьте описание, например: Стоматолог завтра в 15:00.",
@@ -36,6 +38,7 @@ _STRINGS = {
         "saved": "✅ Событие сохранено.", "deleted": "✅ Событие удалено.",
     },
     "es": {
+        "home": "🏠 Inicio / Cancelar",
         "create_mode": "Crea un evento paso a paso o envía una descripción, por ejemplo: «Dentista mañana a las 15:00».",
         "guided": "Paso a paso", "free_text": "Escribir descripción",
         "description": "Envía una descripción, por ejemplo: Dentista mañana a las 15:00.",

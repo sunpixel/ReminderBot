@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from telegram.error import BadRequest, Forbidden, TelegramError
 
 from . import service
-from .interface import PAGE_SIZE, database_lock, delete_message, keyboard, user_lock
+from .interface import PAGE_SIZE, database_lock, delete_message, keyboard, user_lock, with_home
 from .models import ChatState, User
 from .ui_strings import ui
 
@@ -54,7 +54,7 @@ async def refresh_notifications(app, session, state, user, *, page=0, fresh=Fals
         nav.append(("→", f"notices:{page + 1}"))
     if nav:
         rows.append(nav)
-    text, markup = "\n\n".join(lines), keyboard(rows)
+    text, markup = "\n\n".join(lines), with_home(keyboard(rows), lang)
     if state.notification_message_id and not fresh:
         try:
             await app.bot.edit_message_text(text, chat_id=state.chat_id,

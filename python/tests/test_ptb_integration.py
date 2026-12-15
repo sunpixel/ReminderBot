@@ -136,6 +136,79 @@ async def bot(tmp_path):
         await app.post_shutdown(app)
 
 
+def assert_home_button(screen, lang="en"):
+    from schedulebot.ui_strings import ui
+    buttons = [button for row in screen["reply_markup"]["inline_keyboard"] for button in row]
+    home = [button for button in buttons if button.get("callback_data") == "home"]
+    assert len(home) == 1
+    assert home[0]["text"] == ui(lang, "home")
+
+
+@pytest.mark.parametrize("actions", [
+    ["settings"], ["open:lang"], ["open:tz"], ["tz:pick"], ["events:0"], ["create"],
+    ["mode:text"], ["mode:guided"],
+    ["mode:guided", "text:Dentist"],
+    ["mode:guided", "text:Dentist", "quick:10"],
+    ["mode:guided", "text:Dentist", "quick:10", "rec:none"],
+    ["mode:guided", "text:Dentist", "quick:10", "rec:none", "lead:0"],
+    ["mode:guided", "text:Dentist", "text:2000-01-01 12:00"],
+])
+async def test_home_cancels_from_every_screen(bot, actions):
+    await bot.onboard()
+    original_id = (await bot.state()).main_message_id
+    for action in actions:
+        await bot.dispatch(**({"text": action[5:]} if action.startswith("text:") else {"callback": action}))
+        assert_home_button(bot.screen())
+    await bot.dispatch(callback="home")
+    assert bot.app.bot_data["wizards"].get(42) is None
+    assert bot.screen()["text"] == t("en", "menu_main")
+    assert (await bot.state()).main_message_id == original_id
+    async with bot.app.bot_data["sessions"]() as session:
+        assert list(await session.scalars(select(Event))) == []
+    # A queued old save callback cannot save the discarded draft.
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        assert list(await session.scalars(select(Event))) == []
+
+
+async def test_home_during_onboarding_and_cancel_command(bot):
+    await bot.dispatch(text="/start")
+    assert_home_button(bot.screen())
+    await bot.dispatch(callback="home")
+    assert bot.screen()["text"] == t("en", "menu_main")
+    await bot.dispatch(callback="create")
+    assert bot.screen()["text"] == t("en", "pick_language")
+    await bot.dispatch(callback="lang:en")
+    assert_home_button(bot.screen())
+    await bot.dispatch(callback="tz:pick")
+    await bot.dispatch(text="/cancel")
+    assert bot.app.bot_data["wizards"].get(42) is None
+    assert bot.screen()["text"] == t("en", "menu_main")
+    assert (await bot.user()).timezone is None
+
+
+async def test_home_from_edit_delete_and_notifications_preserves_saved_data(bot):
+    await bot.onboard()
+    event = await bot.create()
+    for action in (f"event:{event.id}", f"delete:{event.id}", f"edit:{event.id}"):
+        await bot.dispatch(callback=action)
+        assert_home_button(bot.screen())
+        await bot.dispatch(callback="home")
+        assert bot.app.bot_data["wizards"].get(42) is None
+    await due_event(bot, "Pending reminder")
+    await fire(bot)
+    state = await bot.state()
+    digest = bot.request.visible[(42, state.notification_message_id)]
+    assert_home_button(digest)
+    await bot.dispatch(callback="mode:guided")
+    await bot.dispatch(callback="home")  # same callback when pressed in the digest
+    assert bot.screen()["text"] == t("en", "menu_main")
+    assert (await bot.state()).notification_message_id == state.notification_message_id
+    async with bot.app.bot_data["sessions"]() as session:
+        assert await session.get(Event, event.id) is not None
+        assert await service.list_pending(session, 42, datetime.now(UTC))
+
+
 @pytest.mark.parametrize("lang", ["en", "ru", "es"])
 async def test_onboarding_settings_single_message_and_deleted_inputs(bot, lang):
     await bot.onboard(lang=lang)

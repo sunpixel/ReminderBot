@@ -34,6 +34,15 @@ def keyboard(rows):
     return Markup([[Button(label, callback_data=data) for label, data in row] for row in rows])
 
 
+def with_home(markup, lang):
+    """Give every screen the same escape route, without duplicate home actions."""
+    rows = [[button for button in row if button.callback_data != "home"]
+            for row in markup.inline_keyboard]
+    rows = [row for row in rows if row]
+    rows.append([Button(ui(lang, "home"), callback_data="home")])
+    return Markup(rows)
+
+
 def back(lang, target="home"):
     return [(t(lang, "btn_back"), target)]
 
@@ -56,6 +65,8 @@ async def delete_message(bot, chat_id, message_id):
 
 async def render(bot, session, state, text, markup):
     """Edit the tracked interface, replacing only when Telegram disallows editing."""
+    user = await session.get(User, state.user_id)
+    markup = with_home(markup, (user.language if user else None) or "en")
     if state.main_message_id:
         try:
             await bot.edit_message_text(text, chat_id=state.chat_id,
@@ -243,6 +254,7 @@ async def route(update, context, session: AsyncSession, state, user, wizards):
     bot, uid, lang = context.bot, user.telegram_id, user.language or "en"
     text = update.message.text.strip() if update.message and update.message.text else ""
     action = update.callback_query.data if update.callback_query else None
+    command = None
     if text.startswith("/"):
         command = text.split()[0].split("@")[0]
         action = {"/start": "home", "/cancel": "home", "/settings": "settings", "/timezone": "open:tz",
@@ -256,6 +268,10 @@ async def route(update, context, session: AsyncSession, state, user, wizards):
                     action = target
     if action == "home":
         wizards.cancel(uid)
+        # Home must work even during incomplete onboarding; /start still resumes it.
+        if command != "/start":
+            await show_home(bot, session, state, user)
+            return
     if action and action.startswith("lang:"):
         code = action[5:]
         if code not in SUPPORTED_LANGUAGES:
