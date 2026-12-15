@@ -6,9 +6,11 @@ migration. Requires Python 3.11+.
 
 ## Install and run
 
-From this `python/` directory:
+From the repository root, enter the `python/` directory and create a virtual environment.
+Run the remaining commands in this README from that directory:
 
 ```bash
+cd python
 python -m venv .venv
 ```
 
@@ -24,8 +26,9 @@ Then install the project:
 python -m pip install -e ".[dev]"
 ```
 
-If `.env` does not already exist, copy `.env.example` to `.env` and fill in
-`BOT_TOKEN` using the token from BotFather. Never commit or share this token.
+If `python/.env` does not already exist, copy `python/.env.example` to
+`python/.env` and fill in `BOT_TOKEN` using the token from BotFather.
+Never commit or share this token.
 Existing `.env` files and SQLite databases can be kept unchanged.
 
 ```bash
@@ -42,7 +45,8 @@ Alternatively, dependency-only installations can use
 
 ## Docker deployment
 
-The included `Dockerfile` and `compose.yaml` run the bot as an unprivileged
+The included [`Dockerfile`](python/Dockerfile) and [`compose.yaml`](python/compose.yaml)
+run the bot as an unprivileged
 user and mount a named Docker volume at `/data`. SQLite is configured as
 `/data/schedule.sqlite3`, so the database and its WAL files survive container
 recreation and image updates.
@@ -81,6 +85,7 @@ running multiple bot replicas.
 
 ## Configuration
 
+| Variable | Default / requirement | Description |
 | --- | --- | --- |
 | `BOT_TOKEN` | Required | Telegram bot token |
 | `DB_PATH` | `schedule.sqlite3` | SQLite file, relative to the working directory |
