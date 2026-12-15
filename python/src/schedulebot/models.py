@@ -105,3 +105,63 @@ class OccurrenceReminder(Base):
     failed: Mapped[bool] = mapped_column(Boolean, default=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(String(300), default=None)
+
+
+class EventSchedule(Base):
+    """Service metadata kept separate so existing event schemas stay intact."""
+
+    __tablename__ = "event_schedules"
+
+    event_id: Mapped[int] = mapped_column(
+        ForeignKey("events.id", ondelete="CASCADE"), primary_key=True
+    )
+    timezone: Mapped[str] = mapped_column(String(64))
+    collected_through: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime, default=None
+    )
+
+
+class Notification(Base):
+    """Durable reminder outbox; delivery is separate from acknowledgement."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        UniqueConstraint("occurrence_id", "reminder_id", name="uq_notification_reminder"),
+        # Old callback/delivery IDs must never refer to a replacement notification.
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id", ondelete="CASCADE"), index=True
+    )
+    event_id: Mapped[int] = mapped_column(
+        ForeignKey("events.id", ondelete="CASCADE"), index=True
+    )
+    occurrence_id: Mapped[int] = mapped_column(
+        ForeignKey("occurrences.id", ondelete="CASCADE"), index=True
+    )
+    reminder_id: Mapped[int] = mapped_column(
+        ForeignKey("reminders.id", ondelete="CASCADE")
+    )
+    due_at: Mapped[datetime.datetime] = mapped_column(DateTime, index=True)
+    arrived_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=None)
+    acknowledged: Mapped[bool] = mapped_column(Boolean, default=False)
+    snoozed_until: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=None)
+    delivered: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Compare-and-set token: a stale send cannot mark a newer snooze delivered.
+    delivery_version: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class ChatState(Base):
+    """Restart-safe Telegram message references; no framework dependencies."""
+
+    __tablename__ = "chat_states"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id", ondelete="CASCADE"), primary_key=True
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    main_message_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    notification_message_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    display_name: Mapped[str] = mapped_column(String(200), default="")

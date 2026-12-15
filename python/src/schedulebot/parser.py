@@ -65,6 +65,7 @@ _RELATIVE: dict[str, re.Pattern[str]] = {
 }
 
 _TIME_RE = re.compile(r"\b(\d{1,2}):([0-5]\d)\b")
+_ABSOLUTE_DATE_RE = re.compile(r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}(?:\.\d{4})?)\b")
 _HOUR_SHORT_RE = re.compile(r"\b(\d{1,2})\s*ч\b")
 
 
@@ -145,8 +146,21 @@ def parse_event_input(
             time = (int(m.group(1)), 0)
             spans.append((m.start(), m.end()))
 
-    # 3) Date keywords.
-    if rel_minutes is None:
+    # 3) Explicit calendar date, then date keywords.
+    absolute = _ABSOLUTE_DATE_RE.search(q)
+    invalid_date = False
+    if absolute and rel_minutes is None:
+        value = absolute.group(0)
+        fmt = "%Y-%m-%d" if "-" in value else ("%d.%m.%Y" if value.count(".") == 2 else "%d.%m")
+        try:
+            if fmt == "%d.%m":
+                date = datetime.strptime(value + f".{local_now.year}", "%d.%m.%Y").date()
+            else:
+                date = datetime.strptime(value, fmt).date()
+        except ValueError:
+            invalid_date = True
+        spans.append(absolute.span())
+    if rel_minutes is None and absolute is None:
         m = _NEXTWEEK_RES[lang].search(q)
         if m:
             date = local_now.date() + timedelta(days=7)
@@ -171,6 +185,10 @@ def parse_event_input(
 
     leftover = _strip_spans(q, spans)
     title = re.sub(r"\s+", " ", leftover).strip(" \t,.;:!?-—–\"'()")
+    if spans:
+        # Date/time glue at the edge of a description is not part of its title.
+        glue = {"en": r"(?:at|on)", "ru": r"(?:в|во)", "es": r"(?:a\s+las|a\s+la|el)"}[lang]
+        title = re.sub(rf"(?:\s+|^)(?:{glue}\s*)+$", "", title, flags=re.IGNORECASE).strip()
     if not title or not re.search(r"\w", title, re.UNICODE):
         title = None
 
@@ -198,6 +216,8 @@ def parse_event_input(
             fire_local += timedelta(days=1)
     # date-only: fire stays None and the wizard asks for the missing time.
 
+    if invalid_date:
+        fire_local = None
     ok = title is not None and fire_local is not None and fire_local >= local_now
     return ParseResult(ok, title, fire_local, missing, raw)
 

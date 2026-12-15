@@ -85,25 +85,47 @@ running multiple bot replicas.
 | `BOT_TOKEN` | Required | Telegram bot token |
 | `DB_PATH` | `schedule.sqlite3` | SQLite file, relative to the working directory |
 | `WIZARD_TIMEOUT_SECONDS` | `600` | Lifetime of an in-progress wizard |
-| `POLL_INTERVAL_SECONDS` | `30` | Reserved for future reminder scheduling; not the Telegram polling interval |
+| `POLL_INTERVAL_SECONDS` | `30` | How often the persistent reminder queue is checked (seconds) |
 
 ## Current functionality
 
-- `/start`: pick English, Russian, or Spanish, then a timezone.
-- `/timezone`: choose a common IANA zone or search by city/name.
-- `/settings` or the localized Settings keyboard button: change language/timezone.
-- `/cancel` or a localized Cancel button: discard the active wizard.
-- SQLite persistence for user settings; isolated async sessions per handled update.
-- Framework-independent event parser, recurrence engine, models, and wizard store.
+- Private-chat interface: one tracked bot message, edited in place, with inline
+  navigation. Processed commands and typed input are deleted when Telegram permits.
+  `/start` also removes the old reply keyboard. Old, untracked chat history is not
+  automatically purged.
+- `/start`: pick English, Russian, or Spanish, then a timezone. Settings show and
+  save language/timezone changes. Existing events retain their original timezone;
+  a new timezone applies to newly created events (or an event saved through Edit).
+- Create events with a guided flow or offline natural-language parsing in EN/RU/ES.
+  Explicit dates (`YYYY-MM-DD HH:MM`, `DD.MM.YYYY HH:MM`), weekday names, tomorrow,
+  and relative minutes are supported. Confirm before saving. No external AI service.
+- Choose once/daily/weekly/monthly recurrence and one reminder offset (at event
+  time, 10/30/60 minutes or one day before). Weekly/monthly repeats use the initial
+  date's weekday/day. Nonexistent DST times are rejected at entry; repeated clock
+  times use the first occurrence.
+- My events: up to 12 upcoming events per page, sorted by the next event time,
+  with previous/next buttons and owner-scoped details, Edit and confirmed Delete.
+  Edit replaces the event schedule; Delete removes the entire recurring series.
+- Persistent reminder polling, including overdue reminders after downtime.
+  A separate notification digest mentions the user, groups pending notifications
+  by event occurrence (newest arrival first), and links to event details. Up to
+  12 groups per page, with Acknowledge and Remind in 10 minutes per occurrence.
+- A new arrival deletes/replaces the previous digest with a non-silent message;
+  acknowledgment, snoozing and pagination edit it quietly. Acknowledging a recurring
+  event dismisses only that occurrence. Snoozes and tracked message IDs survive
+  restarts. Delivery failures retry on subsequent polling ticks.
 
-**Not implemented yet:** the Create event/My events menu actions and reminder
-delivery. These were already unfinished before the framework migration; the
-migration does not add those features. The corresponding future create-event
-test module remains skipped.
+Run only one polling process per token and database. Telegram notification/mute
+settings control popups. Telegram may refuse deleting old messages; this can
+prevent replacing a very old notification digest until the old message is removed.
+Delivery is at-least-once: a crash between Telegram sending and the database commit
+can cause a repeat. There are no new required environment variables. New tables
+are added automatically without deleting existing event/user tables.
 
 Wizard state lives in memory and is lost on restart. Expired states are
-removed before handling the next user update. Saved user settings remain in SQLite.
-The database schema is unchanged by this migration.
+removed before handling the next user update. Saved events, reminders, message IDs,
+and user settings remain in SQLite.
+
 
 ## Tests
 

@@ -177,3 +177,25 @@ class TestRelativeAndExtras:
         r = parse("  Dentist   friday  14:30  ")
         assert r.raw == "  Dentist   friday  14:30  "
         assert r.title == "Dentist"
+
+
+class TestExplicitDates:
+    def test_iso_date_and_glue(self):
+        r = parse("Dentist on 2026-12-25 at 15:00")
+        assert r.fire_local == datetime(2026, 12, 25, 15, 0)
+        assert r.title == "Dentist"
+
+    def test_dot_date(self):
+        r = parse("Dentist 25.12.2026 15:00")
+        assert r.fire_local == datetime(2026, 12, 25, 15, 0)
+        assert r.title == "Dentist"
+
+    def test_invalid_date_does_not_become_tomorrow(self):
+        r = parse("Dentist 2026-02-31 15:00")
+        assert not r.ok
+        assert r.fire_local is None
+
+    def test_past_explicit_date_is_not_shifted(self):
+        r = parse("Dentist 2025-12-25 15:00")
+        assert not r.ok
+        assert r.fire_local == datetime(2025, 12, 25, 15, 0)

@@ -1,25 +1,31 @@
-"""Offline integration tests through PTB's real Application dispatcher."""
+"""Offline flows through PTB's real dispatcher; no Telegram connection."""
 
 import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from telegram import InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from sqlalchemy import select
+from telegram import Update
 from telegram.ext import ExtBot
 from telegram.request import BaseRequest
 
+from schedulebot import service
 from schedulebot.config import Settings
+from schedulebot.delivery import delivery_tick
 from schedulebot.i18n import t
-from schedulebot.keyboards import cancel_keyboard, language_picker, main_menu, timezone_shortlist
 from schedulebot.main import build_application
-from schedulebot.models import User
+from schedulebot.models import ChatState, Event, Notification, User
+
+UTC = timezone.utc
 
 
 class FakeRequest(BaseRequest):
-    """Minimal Bot API transport: no requests ever leave the process."""
-
     def __init__(self):
         self.calls = []
+        self.visible = {}
+        self.seq = 10000
+        self.fail_next_send = False
+        self.fail_next_edit = False
 
     @property
     def read_timeout(self):
@@ -37,12 +43,20 @@ class FakeRequest(BaseRequest):
         self.calls.append((endpoint, data))
         if endpoint == "getMe":
             result = {"id": 999, "is_bot": True, "first_name": "Test", "username": "test_bot"}
-        elif endpoint == "sendMessage":
-            result = {
-                "message_id": len(self.calls), "date": 1,
-                "chat": {"id": data["chat_id"], "type": "private"},
-                "text": data["text"],
-            }
+        elif endpoint in ("sendMessage", "editMessageText"):
+            if endpoint == "sendMessage" and self.fail_next_send:
+                self.fail_next_send = False
+                return 400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: test send failure"}).encode()
+            if endpoint == "editMessageText" and self.fail_next_edit:
+                self.fail_next_edit = False
+                return 400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: message to edit not found"}).encode()
+            self.seq += 1
+            mid = self.seq if endpoint == "sendMessage" else data["message_id"]
+            self.visible[(data["chat_id"], mid)] = data
+            result = {"message_id": mid, "date": 1, "chat": {"id": data["chat_id"], "type": "private"}, "text": data["text"]}
+        elif endpoint == "deleteMessage":
+            self.visible.pop((data["chat_id"], data["message_id"]), None)
+            result = True
         elif endpoint == "answerCallbackQuery":
             result = True
         else:
@@ -52,32 +66,22 @@ class FakeRequest(BaseRequest):
 
 class Harness:
     def __init__(self, app, request):
-        self.app = app
-        self.request = request
-        self.seq = 0
-        self.errors = []
+        self.app, self.request, self.seq, self.errors = app, request, 0, []
 
     async def dispatch(self, *, text=None, callback=None, uid=42, inaccessible=False):
         self.seq += 1
-        user = {"id": uid, "is_bot": False, "first_name": "Tester"}
-        message = {
-            "message_id": self.seq, "date": 1,
-            "chat": {"id": uid, "type": "private"}, "from": user,
-        }
+        user = {"id": uid, "is_bot": False, "first_name": "Tester <&>"}
         payload = {"update_id": self.seq}
+        message = {"message_id": self.seq, "date": int(datetime.now(UTC).timestamp()),
+                   "chat": {"id": uid, "type": "private"}, "from": user}
         if callback is not None:
-            callback_payload = {
-                "id": str(self.seq), "from": user, "chat_instance": "test",
-                "data": callback,
-            }
+            payload["callback_query"] = {"id": str(self.seq), "from": user, "chat_instance": "test", "data": callback}
             if not inaccessible:
-                callback_payload["message"] = message
-            payload["callback_query"] = callback_payload
+                payload["callback_query"]["message"] = message
         else:
             message["text"] = text
             if text.startswith("/"):
-                message["entities"] = [{"type": "bot_command", "offset": 0,
-                                        "length": len(text.split()[0])}]
+                message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
             payload["message"] = message
         await self.app.process_update(Update.de_json(payload, self.app.bot))
         assert not self.errors, self.errors
@@ -86,13 +90,29 @@ class Harness:
         async with self.app.bot_data["sessions"]() as session:
             return await session.get(User, uid)
 
-    @property
-    def messages(self):
-        return [data for endpoint, data in self.request.calls if endpoint == "sendMessage"]
+    async def state(self, uid=42):
+        async with self.app.bot_data["sessions"]() as session:
+            return await session.get(ChatState, uid)
 
-    @property
-    def wizards(self):
-        return self.app.bot_data["wizards"]
+    async def onboard(self, uid=42, lang="en"):
+        await self.dispatch(text="/start", uid=uid)
+        await self.dispatch(callback=f"lang:{lang}", uid=uid)
+        await self.dispatch(callback="tz:UTC", uid=uid)
+        await self.dispatch(callback="home", uid=uid)
+
+    def screen(self, uid=42):
+        return list(data for (chat, _), data in self.request.visible.items() if chat == uid)[0]
+
+    async def create(self, title="Dentist", recurrence="none", minutes=10):
+        await self.dispatch(callback="create")
+        await self.dispatch(callback="mode:guided")
+        await self.dispatch(text=title)
+        await self.dispatch(callback=f"quick:{minutes}")
+        await self.dispatch(callback=f"rec:{recurrence}")
+        await self.dispatch(callback="lead:0")
+        await self.dispatch(callback="save")
+        async with self.app.bot_data["sessions"]() as session:
+            return (await session.scalars(select(Event).order_by(Event.id.desc()))).first()
 
 
 @pytest.fixture
@@ -109,6 +129,7 @@ async def bot(tmp_path):
     try:
         await app.initialize()
         await app.post_init(app)
+        await app.post_stop(app)  # advance reminder ticks explicitly in tests
         yield harness
     finally:
         await app.shutdown()
@@ -116,120 +137,244 @@ async def bot(tmp_path):
 
 
 @pytest.mark.parametrize("lang", ["en", "ru", "es"])
-async def test_full_onboarding_and_restart(bot, lang):
-    await bot.dispatch(text="/start")
-    assert bot.messages[-1]["text"] == t("en", "pick_language")
-    assert (await bot.user()).language is None
-    await bot.dispatch(callback=f"lang:{lang}")
+async def test_onboarding_settings_single_message_and_deleted_inputs(bot, lang):
+    await bot.onboard(lang=lang)
+    state = await bot.state()
+    assert len(bot.request.visible) == 1
+    assert "inline_keyboard" in bot.screen()["reply_markup"]
+    assert (await bot.user()).timezone == "UTC"
     assert (await bot.user()).language == lang
-    assert bot.messages[-1]["text"] == t(lang, "pick_timezone")
-    await bot.dispatch(callback="tz:Europe/Madrid")
-    user = await bot.user()
-    assert user.timezone == "Europe/Madrid"
-    assert bot.messages[-1]["text"] == t(lang, "menu_main")
-    bot.wizards.start(42, "other")
-    await bot.dispatch(text="/start")
-    assert bot.wizards.get(42) is None
-    assert bot.messages[-1]["text"] == t(lang, "menu_main")
-    await bot.dispatch(callback="lang:en")
-    assert (await bot.user()).timezone == "Europe/Madrid"
-    assert bot.messages[-1]["text"] == t("en", "menu_main")
-
-
-async def test_city_input_and_retry_shortlist(bot):
-    await bot.dispatch(text="/start")
-    await bot.dispatch(callback="lang:ru")
-    # /start for a user with a language but no timezone resumes the shortlist.
-    await bot.dispatch(text="/start")
-    assert bot.messages[-1]["text"] == t("ru", "pick_timezone")
-    await bot.dispatch(callback="tz:pick")
-    for _ in range(3):
-        await bot.dispatch(text="Atlantis")
-    assert bot.messages[-1]["text"] == t("ru", "pick_timezone")
-    assert bot.wizards.get(42).data["fails"] == 0
-    await bot.dispatch(text="Берлин")
-    assert (await bot.user()).timezone == "Europe/Berlin"
-    assert bot.wizards.get(42) is None
-
-
-@pytest.mark.parametrize("cancel", ["/cancel", *(t(lang, "btn_cancel") for lang in ("en", "ru", "es"))])
-async def test_cancel_has_priority_over_city_fallback(bot, cancel):
-    await bot.dispatch(callback="tz:pick")
-    await bot.dispatch(text=cancel)
-    assert bot.wizards.get(42) is None
-    assert (await bot.user()).timezone is None
-    assert bot.messages[-1]["text"] == t("en", "menu_main")
-
-
-async def test_settings_commands_and_buttons(bot):
-    await bot.dispatch(text="/settings")
-    assert bot.messages[-1]["text"] == t("en", "settings_title")
-    await bot.dispatch(callback="open:lang")
-    assert bot.messages[-1]["text"] == t("en", "pick_language")
-    await bot.dispatch(callback="lang:es")
-    await bot.dispatch(text=t("es", "menu_settings"))
-    assert bot.messages[-1]["text"] == t("es", "settings_title")
-    await bot.dispatch(callback="tz:pick")
+    await bot.dispatch(callback="settings")
+    assert t(lang, "settings_title") in bot.screen()["text"]
     await bot.dispatch(callback="open:tz")
-    assert bot.wizards.get(42) is None
-    assert bot.messages[-1]["text"] == t("es", "pick_timezone")
     await bot.dispatch(callback="tz:pick")
-    await bot.dispatch(text="/timezone")
-    assert bot.wizards.get(42) is None
+    await bot.dispatch(text="Berlin")
+    assert (await bot.user()).timezone == "Europe/Berlin"
+    assert (await bot.state()).main_message_id == state.main_message_id
+    assert len(bot.request.visible) == 1
+    assert any(method == "deleteMessage" and data["message_id"] == bot.seq for method, data in bot.request.calls)
+    await bot.dispatch(callback="open:lang")
+    await bot.dispatch(callback="lang:es")
+    assert (await bot.user()).language == "es"
 
 
-@pytest.mark.parametrize("data", ["lang:de", "lang:", "tz:", "open:", "open:bogus"])
-async def test_malformed_callbacks_are_acknowledged(bot, data):
+async def test_guided_create_confirm_save_and_delete(bot):
+    await bot.onboard()
+    event = await bot.create("Dentist", "weekly")
+    assert event.title == "Dentist"
+    assert event.recurrence == "weekly"
+    assert "Dentist" in bot.screen()["text"]
+    assert len(bot.request.visible) == 1
+    await bot.dispatch(callback=f"delete:{event.id}")
+    async with bot.app.bot_data["sessions"]() as session:
+        assert await session.get(Event, event.id) is not None
+    await bot.dispatch(callback=f"destroy:{event.id}")
+    async with bot.app.bot_data["sessions"]() as session:
+        assert await session.get(Event, event.id) is None
+
+
+async def test_natural_language_and_edit(bot):
+    await bot.onboard()
+    await bot.dispatch(text="Dentist tomorrow at 15:00")
+    await bot.dispatch(callback="rec:none")
+    await bot.dispatch(callback="lead:30")
+    # Confirmation must not save yet.
+    async with bot.app.bot_data["sessions"]() as session:
+        assert list(await session.scalars(select(Event))) == []
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        event = (await session.scalars(select(Event))).one()
+        ident = event.id
+    await bot.dispatch(callback=f"edit:{ident}")
+    await bot.dispatch(text="New dentist")
+    await bot.dispatch(text="2035-12-25 18:30")
+    await bot.dispatch(callback="rec:monthly")
+    await bot.dispatch(callback="lead:10")
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        event = await session.get(Event, ident)
+        assert event.title == "New dentist"
+        assert event.recurrence == "monthly"
+
+
+async def test_past_dates_and_missing_time_are_not_saved(bot):
+    await bot.onboard()
+    await bot.dispatch(text="Dentist")
+    assert bot.app.bot_data["wizards"].get(42).step == "when"
+    await bot.dispatch(text="2000-01-01 12:00")
+    assert bot.app.bot_data["wizards"].get(42).step == "when"
+    await bot.dispatch(callback="home")
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        assert list(await session.scalars(select(Event))) == []
+
+
+async def test_event_pagination_and_owner_scope(bot):
+    await bot.onboard()
+    await bot.onboard(uid=43)
+    now = datetime.now(UTC).replace(tzinfo=None, second=0, microsecond=0)
+    async with bot.app.bot_data["sessions"]() as session:
+        for i in range(14):
+            await service.create_event(session, 42, title=f"Item {i:02}", local_datetime=now + timedelta(days=14-i), timezone="UTC")
+        await session.commit()
+        events = await service.list_events(session, 42, limit=20)
+        event_id = events[0].id
+    await bot.dispatch(callback="events:0")
+    rows = bot.screen()["reply_markup"]["inline_keyboard"]
+    assert len([row for row in rows if row[0]["callback_data"].startswith("event:")]) == 12
+    assert "Item 13" in rows[0][0]["text"]
+    await bot.dispatch(callback="events:1")
+    rows = bot.screen()["reply_markup"]["inline_keyboard"]
+    assert len([row for row in rows if row[0]["callback_data"].startswith("event:")]) == 2
+    await bot.dispatch(callback=f"destroy:{event_id}", uid=43)
+    async with bot.app.bot_data["sessions"]() as session:
+        assert await session.get(Event, event_id) is not None
+
+
+async def due_event(bot, title, delta=0):
+    now = datetime.now(UTC).replace(tzinfo=None, second=0, microsecond=0)
+    async with bot.app.bot_data["sessions"]() as session:
+        item = await service.create_event(session, 42, title=title,
+                                          local_datetime=now - timedelta(minutes=1 + delta), timezone="UTC")
+        await session.commit()
+    return item
+
+
+async def fire(bot):
+    # collect_due accepts injected now; digest visibility uses real current time.
+    async with bot.app.bot_data["sessions"]() as session:
+        await service.collect_due(session, datetime.now(UTC) + timedelta(seconds=10))
+        await session.commit()
+    await delivery_tick(bot.app, now=datetime.now(UTC) + timedelta(seconds=10))
+
+
+async def test_combined_notifications_ack_and_snooze(bot):
+    await bot.onboard()
+    main_id = (await bot.state()).main_message_id
+    await due_event(bot, "First <event>")
+    await fire(bot)
+    state = await bot.state()
+    assert state.notification_message_id
+    old_notice = state.notification_message_id
+    await due_event(bot, "Second")
+    await fire(bot)
+    state = await bot.state()
+    assert state.main_message_id == main_id
+    assert state.notification_message_id != old_notice
+    assert len(bot.request.visible) == 2
+    digest = bot.request.visible[(42, state.notification_message_id)]
+    assert digest["text"].index("Second") < digest["text"].index("First")
+    assert "Tester &lt;&amp;&gt;" in digest["text"]
+    assert "?start=event_" in digest["text"]
+    assert digest["disable_notification"] is False
+    async with bot.app.bot_data["sessions"]() as session:
+        items = await service.list_pending(session, 42, datetime.now(UTC) + timedelta(seconds=10))
+    await bot.dispatch(callback=f"ack:{items[0].id}")
+    assert len(bot.request.visible) == 2
+    await bot.dispatch(callback=f"snooze:{items[1].id}")
+    assert len(bot.request.visible) == 1
+    async with bot.app.bot_data["sessions"]() as session:
+        notification = await session.get(Notification, items[1].id)
+        assert notification.snoozed_until > datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=9)
+    await delivery_tick(bot.app, now=datetime.now(UTC) + timedelta(minutes=11))
+    state = await bot.state()
+    assert state.main_message_id == main_id
+    assert len(bot.request.visible) == 2
+    assert state.notification_message_id
+    assert bot.request.visible[(42, state.notification_message_id)]["disable_notification"] is False
+
+
+async def test_message_ids_survive_application_restart(bot):
+    await bot.onboard()
+    original = (await bot.state()).main_message_id
+    request = bot.request
+    ext_bot = ExtBot("123456:offline-test-token", request=request, get_updates_request=FakeRequest())
+    app = build_application(bot.app.bot_data["settings"], bot=ext_bot)
+    restarted = Harness(app, request)
+
+    async def collect_error(update, context):
+        restarted.errors.append(context.error)
+
+    app.add_error_handler(collect_error)
+    try:
+        await app.initialize()
+        await app.post_init(app)
+        await app.post_stop(app)
+        await restarted.dispatch(callback="settings")
+        assert (await restarted.state()).main_message_id == original
+        assert len(request.visible) == 1
+    finally:
+        await app.shutdown()
+        await app.post_shutdown(app)
+
+
+async def test_relative_input_saves_at_minute_precision(bot):
+    await bot.onboard()
+    await bot.dispatch(text="Take pills in 10 minutes")
+    await bot.dispatch(callback="rec:none")
+    await bot.dispatch(callback="lead:0")
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        item = (await session.scalars(select(Event))).one()
+        assert item.title == "Take pills"
+        assert item.first_fire_utc.second == 0
+
+
+async def test_missing_main_message_is_replaced(bot):
+    await bot.onboard()
+    old_id = (await bot.state()).main_message_id
+    bot.request.visible.pop((42, old_id))
+    bot.request.fail_next_edit = True
+    await bot.dispatch(callback="settings")
+    assert (await bot.state()).main_message_id != old_id
+    assert len(bot.request.visible) == 1
+
+
+@pytest.mark.parametrize("data", ["lang:de", "event:bad", "events:bad", "rec:evil", "lead:evil", "unknown"])
+async def test_malformed_callbacks_do_not_crash(bot, data):
+    await bot.onboard()
     await bot.dispatch(callback=data)
+    assert len(bot.request.visible) == 1
+
+
+async def test_inaccessible_callback_is_acknowledged(bot):
+    await bot.dispatch(callback="settings", inaccessible=True)
+    assert not bot.request.visible
     assert bot.request.calls[-1][0] == "answerCallbackQuery"
-    user = await bot.user()
-    assert user is None or user.language is None
 
 
-async def test_invalid_timezone_is_not_saved(bot):
-    await bot.dispatch(callback="tz:not/a/timezone")
-    assert (await bot.user()).timezone is None
-    endpoint, data = bot.request.calls[-1]
-    assert endpoint == "answerCallbackQuery"
-    assert data["show_alert"] is True
+async def test_expired_wizard_does_not_save(bot):
+    await bot.onboard()
+    await bot.dispatch(callback="mode:guided")
+    bot.app.bot_data["wizards"].get(42).started_at -= timedelta(hours=1)
+    await bot.dispatch(callback="save")
+    assert "expired" in bot.screen()["text"]
 
 
-@pytest.mark.parametrize("data", ["tz:Europe/Berlin", "tz:pick", "lang:en", "open:tz"])
-async def test_inaccessible_callback_message_does_not_crash(bot, data):
-    await bot.dispatch(callback=data, inaccessible=True)
-    assert not bot.messages
-    assert any(endpoint == "answerCallbackQuery" for endpoint, _ in bot.request.calls)
+async def test_notification_send_failure_retries_without_extra_interface(bot):
+    await bot.onboard()
+    await due_event(bot, "Retry me")
+    bot.request.fail_next_send = True
+    await fire(bot)
+    assert len(bot.request.visible) == 1
+    await fire(bot)
+    assert len(bot.request.visible) == 2
 
 
-async def test_city_text_without_wizard_is_ignored(bot):
-    await bot.dispatch(text="Berlin")
-    assert not bot.messages
-    assert await bot.user() is None
-
-
-async def test_users_have_independent_sessions_and_wizards(bot):
-    await bot.dispatch(callback="tz:pick", uid=42)
-    await bot.dispatch(callback="tz:pick", uid=43)
-    await bot.dispatch(text="Tokyo", uid=43)
-    assert (await bot.user(43)).timezone == "Asia/Tokyo"
-    assert (await bot.user(42)).timezone is None
-    assert bot.wizards.get(42) is not None
-    assert bot.wizards.get(43) is None
-
-
-async def test_expired_wizard_cannot_consume_city_input(bot):
-    await bot.dispatch(callback="tz:pick")
-    bot.wizards.get(42).started_at = datetime.now(timezone.utc) - timedelta(hours=1)
-    before = len(bot.messages)
-    await bot.dispatch(text="Berlin")
-    assert bot.wizards.get(42) is None
-    assert (await bot.user()).timezone is None
-    assert len(bot.messages) == before
-
-
-def test_keyboards_are_native_ptb_objects():
-    assert isinstance(language_picker(), InlineKeyboardMarkup)
-    assert isinstance(timezone_shortlist(), InlineKeyboardMarkup)
-    assert isinstance(main_menu("en"), ReplyKeyboardMarkup)
-    assert [len(row) for row in main_menu("en").keyboard] == [2, 1]
-    assert cancel_keyboard("es").keyboard[0][0].text == t("es", "btn_cancel")
+async def test_notification_pagination_and_event_open_keeps_digest(bot):
+    await bot.onboard()
+    for i in range(13):
+        await due_event(bot, f"Event {i:02}")
+    await fire(bot)
+    state = await bot.state()
+    digest_id = state.notification_message_id
+    digest = bot.request.visible[(42, digest_id)]
+    assert "1/2" in digest["text"]
+    assert len([r for r in digest["reply_markup"]["inline_keyboard"] if r[0]["callback_data"].startswith("event:")]) == 12
+    await bot.dispatch(callback="notices:1")
+    digest = bot.request.visible[(42, digest_id)]
+    assert "2/2" in digest["text"]
+    event_action = digest["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    await bot.dispatch(callback=event_action)
+    assert (await bot.state()).notification_message_id == digest_id
+    assert len(bot.request.visible) == 2
