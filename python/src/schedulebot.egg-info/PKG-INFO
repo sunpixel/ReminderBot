@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: schedulebot
+Version: 0.1.0
+Summary: Telegram calendar/reminder bot (RU/EN/ES, timezone-aware)
+Requires-Python: >=3.11
+Requires-Dist: python-telegram-bot==22.8
+Requires-Dist: sqlalchemy[asyncio]>=2.0
+Requires-Dist: aiosqlite>=0.20
+Requires-Dist: python-dotenv>=1.0
+Requires-Dist: tzdata>=2024.1
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.24; extra == "dev"

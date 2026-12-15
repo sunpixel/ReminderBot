@@ -19,7 +19,7 @@ def load_settings() -> Settings:
 
     Raises RuntimeError when BOT_TOKEN is missing or empty.
     """
-    load_dotenv()
+    load_dotenv(encoding="utf-8-sig")
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
         raise RuntimeError(
