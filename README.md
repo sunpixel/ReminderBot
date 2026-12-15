@@ -4,6 +4,16 @@ A timezone-aware Telegram reminder-bot project using
 **python-telegram-bot 22.8**, the latest stable PyPI release checked for this
 migration. Requires Python 3.11+.
 
+## License
+
+**Proprietary — All Rights Reserved.** This project is not open source.
+Copying, forking, modification, redistribution, use, and sale require prior
+written permission, except where applicable law or hosting-platform terms
+provide otherwise. See [LICENSE](LICENSE) for the full terms.
+
+Public hosting on GitHub may permit viewing and forking under GitHub's Terms
+of Service; this notice does not override those rights.
+
 ## Install and run
 
 From the repository root, enter the `python/` directory and create a virtual environment.

@@ -1,0 +1,42 @@
+Schedulebot — Proprietary License
+
+Copyright (c) 2026 Schedulebot contributors.
+All rights reserved.
+
+This software and its accompanying source code and documentation (the
+"Software") are proprietary. Public availability of the Software does not
+make it open source or grant a license to use it.
+
+Except with prior written permission from the applicable copyright holders,
+you may not:
+
+1. Copy, reproduce, download, or fork the Software, in whole or in part.
+2. Modify, adapt, translate, or create derivative works of the Software.
+3. Distribute, publish, sublicense, transfer, rent, or otherwise make copies
+   of the Software or derivative works available to others.
+4. Sell, resell, commercialize, or use the Software or derivative works to
+   provide a paid product or service.
+5. Use or operate the Software except as separately authorized in writing.
+
+No license is granted by implication, estoppel, or otherwise. Installation
+instructions and examples in the documentation do not grant permission to
+use, copy, or distribute the Software.
+
+These restrictions do not limit rights that cannot lawfully be restricted,
+including applicable statutory exceptions. They also do not override rights
+that the copyright holders grant to a hosting platform or its users under
+that platform's applicable terms. In particular, hosting this repository
+publicly on GitHub may permit viewing and forking through GitHub under
+GitHub's Terms of Service. No additional permission for redistribution,
+commercial use, or sale is granted by this notice.
+
+Third-party dependencies and materials remain subject to their own licenses.
+This license applies only to material for which the Schedulebot contributors
+hold the relevant rights; it does not replace third-party license terms.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. TO THE MAXIMUM EXTENT
+PERMITTED BY LAW, THE COPYRIGHT HOLDERS SHALL NOT BE LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY ARISING FROM OR IN CONNECTION WITH THE SOFTWARE
+OR ITS USE.
