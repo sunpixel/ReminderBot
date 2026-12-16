@@ -103,10 +103,11 @@ class Harness:
     def screen(self, uid=42):
         return list(data for (chat, _), data in self.request.visible.items() if chat == uid)[0]
 
-    async def create(self, title="Dentist", recurrence="none", minutes=10):
+    async def create(self, title="Dentist", recurrence="none", minutes=10, notes=None):
         await self.dispatch(callback="create")
         await self.dispatch(callback="mode:guided")
         await self.dispatch(text=title)
+        await self.dispatch(**({"callback": "notes:skip"} if notes is None else {"text": notes}))
         await self.dispatch(callback=f"quick:{minutes}")
         await self.dispatch(callback=f"rec:{recurrence}")
         await self.dispatch(callback="lead:0")
@@ -148,10 +149,11 @@ def assert_home_button(screen, lang="en"):
     ["settings"], ["open:lang"], ["open:tz"], ["tz:pick"], ["events:0"], ["create"],
     ["mode:text"], ["mode:guided"],
     ["mode:guided", "text:Dentist"],
-    ["mode:guided", "text:Dentist", "quick:10"],
-    ["mode:guided", "text:Dentist", "quick:10", "rec:none"],
-    ["mode:guided", "text:Dentist", "quick:10", "rec:none", "lead:0"],
-    ["mode:guided", "text:Dentist", "text:2000-01-01 12:00"],
+    ["mode:guided", "text:Dentist", "notes:skip"],
+    ["mode:guided", "text:Dentist", "notes:skip", "quick:10"],
+    ["mode:guided", "text:Dentist", "notes:skip", "quick:10", "rec:none"],
+    ["mode:guided", "text:Dentist", "notes:skip", "quick:10", "rec:none", "lead:0"],
+    ["mode:guided", "text:Dentist", "notes:skip", "text:2000-01-01 12:00"],
 ])
 async def test_home_cancels_from_every_screen(bot, actions):
     await bot.onboard()
@@ -259,11 +261,13 @@ async def test_natural_language_and_edit(bot):
         event = (await session.scalars(select(Event))).one()
         ident = event.id
     await bot.dispatch(callback=f"edit:{ident}")
-    await bot.dispatch(text="New dentist")
-    await bot.dispatch(text="2035-12-25 18:30")
-    await bot.dispatch(callback="rec:monthly")
-    await bot.dispatch(callback="lead:10")
-    await bot.dispatch(callback="save")
+    for field, action in [("title", {"text": "New dentist"}),
+                          ("when", {"text": "2035-12-25 18:30"}),
+                          ("recurrence", {"callback": "rec:monthly"}),
+                          ("reminder", {"callback": "lead:10"})]:
+        await bot.dispatch(callback=f"field:{ident}:{field}")
+        await bot.dispatch(**action)
+        await bot.dispatch(callback="save")
     async with bot.app.bot_data["sessions"]() as session:
         event = await session.get(Event, ident)
         assert event.title == "New dentist"
@@ -345,8 +349,11 @@ async def test_combined_notifications_ack_and_snooze(bot):
     await bot.dispatch(callback=f"ack:{items[0].id}")
     assert len(bot.request.visible) == 2
     await bot.dispatch(callback=f"snooze:{items[1].id}")
-    assert len(bot.request.visible) == 1
+    assert len(bot.request.visible) == 2
     async with bot.app.bot_data["sessions"]() as session:
+        remaining = await service.list_pending(session, 42, datetime.now(UTC))
+        assert len(remaining) == 2
+        assert {entry.id for entry in remaining}.isdisjoint({items[0].id, items[1].id})
         notification = await session.get(Notification, items[1].id)
         assert notification.snoozed_until > datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=9)
     await delivery_tick(bot.app, now=datetime.now(UTC) + timedelta(minutes=11))
@@ -442,12 +449,90 @@ async def test_notification_pagination_and_event_open_keeps_digest(bot):
     state = await bot.state()
     digest_id = state.notification_message_id
     digest = bot.request.visible[(42, digest_id)]
-    assert "1/2" in digest["text"]
+    assert "1/3" in digest["text"]
     assert len([r for r in digest["reply_markup"]["inline_keyboard"] if r[0]["callback_data"].startswith("event:")]) == 12
     await bot.dispatch(callback="notices:1")
     digest = bot.request.visible[(42, digest_id)]
-    assert "2/2" in digest["text"]
+    assert "2/3" in digest["text"]
     event_action = digest["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
     await bot.dispatch(callback=event_action)
     assert (await bot.state()).notification_message_id == digest_id
     assert len(bot.request.visible) == 2
+
+
+@pytest.mark.parametrize("lang", ["en", "ru", "es"])
+async def test_guided_notes_and_day_month_date(bot, lang):
+    await bot.onboard(lang=lang)
+    await bot.dispatch(callback="mode:guided")
+    await bot.dispatch(text="Appointment <&>")
+    assert bot.app.bot_data["wizards"].get(42).step == "notes"
+    notes = "First line <&>\nSecond line\n" + "x" * 600
+    await bot.dispatch(text=notes)
+    assert bot.app.bot_data["wizards"].get(42).step == "when"
+    await bot.dispatch(text="25-12-2035 18:30")
+    await bot.dispatch(callback="rec:weekly")
+    await bot.dispatch(callback="lead:0")
+    async with bot.app.bot_data["sessions"]() as session:
+        assert list(await session.scalars(select(Event))) == []
+    assert notes in bot.screen()["text"]
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        event = (await session.scalars(select(Event))).one()
+        detail = await service.get_event(session, 42, event.id)
+        assert detail.detail == notes
+        assert detail.local_datetime == datetime(2035, 12, 25, 18, 30)
+        assert detail.reminder_offsets == (-10, 0)
+
+
+@pytest.mark.parametrize("field,actions,changes", [
+    ("title", [{"text": "Renamed"}], {"title": "Renamed"}),
+    ("notes", [{"text": "New notes\nAnother line"}], {"detail": "New notes\nAnother line"}),
+    ("notes", [{"callback": "notes:skip"}], {"detail": ""}),
+    ("when", [{"text": "24-12-2035 19:45"}], {"local_datetime": datetime(2035, 12, 24, 19, 45)}),
+    ("zone", [{"text": "Asia/Tokyo"}], {"timezone": "Asia/Tokyo"}),
+    ("recurrence", [{"callback": "rec:monthly"}], {"recurrence": "monthly"}),
+    ("reminder", [{"callback": "lead:30"}], {"reminder_offsets": (-30, 0)}),
+    ("reminder", [{"callback": "lead:custom"}, {"text": "5, 30, 60"}],
+     {"reminder_offsets": (-60, -30, -5, 0)}),
+])
+async def test_editor_changes_only_selected_field_after_save(bot, field, actions, changes):
+    await bot.onboard()
+    event = await bot.create(notes="Original notes\nSecond line", minutes=60)
+    keys = ("title", "detail", "local_datetime", "timezone", "recurrence", "reminder_offsets")
+    async with bot.app.bot_data["sessions"]() as session:
+        await service.patch_event(session, 42, event.id, local_datetime=datetime(2035, 12, 25, 18, 30))
+        await session.commit()
+        before = await service.get_event(session, 42, event.id)
+    await bot.dispatch(callback=f"edit:{event.id}")
+    callbacks = {button["callback_data"] for row in bot.screen()["reply_markup"]["inline_keyboard"] for button in row}
+    assert {f"field:{event.id}:{name}" for name in ("title", "notes", "when", "zone", "recurrence", "reminder")} <= callbacks
+    await bot.dispatch(callback=f"field:{event.id}:{field}")
+    assert bot.app.bot_data["wizards"].get(42).step == field
+    for action in actions:
+        await bot.dispatch(**action)
+    assert bot.app.bot_data["wizards"].get(42).step == "confirm"
+    async with bot.app.bot_data["sessions"]() as session:
+        unsaved = await service.get_event(session, 42, event.id)
+        assert all(getattr(unsaved, key) == getattr(before, key) for key in keys)
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        saved = await service.get_event(session, 42, event.id)
+        for key in keys:
+            assert getattr(saved, key) == changes.get(key, getattr(before, key))
+    assert bot.app.bot_data["wizards"].get(42) is None
+
+
+async def test_notes_limit_rejects_long_input_without_advancing(bot):
+    await bot.onboard()
+    await bot.dispatch(callback="mode:guided")
+    await bot.dispatch(text="Notes limit")
+    await bot.dispatch(text="x" * 2501)
+    assert bot.app.bot_data["wizards"].get(42).step == "notes"
+    await bot.dispatch(text="x" * 2500)
+    assert bot.app.bot_data["wizards"].get(42).step == "when"
+    await bot.dispatch(callback="quick:60")
+    await bot.dispatch(callback="rec:none")
+    await bot.dispatch(callback="lead:10")
+    await bot.dispatch(callback="save")
+    async with bot.app.bot_data["sessions"]() as session:
+        assert len((await session.scalars(select(Event))).one().detail) == 2500

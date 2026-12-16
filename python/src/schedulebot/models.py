@@ -165,3 +165,48 @@ class ChatState(Base):
     main_message_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
     notification_message_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
     display_name: Mapped[str] = mapped_column(String(200), default="")
+
+
+class GoogleCredential(Base):
+    """Encrypted Google tokens, separate from imported schedule events."""
+
+    __tablename__ = "google_credentials"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id", ondelete="CASCADE"), primary_key=True
+    )
+    generation: Mapped[str] = mapped_column(String(64))
+    access_token: Mapped[str | None] = mapped_column(String, default=None)
+    refresh_token: Mapped[str | None] = mapped_column(String, default=None)
+    expires_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=None)
+
+
+class GoogleOAuthState(Base):
+    """Only a SHA-256 digest of each short-lived, single-use OAuth state."""
+
+    __tablename__ = "google_oauth_states"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id", ondelete="CASCADE"), index=True
+    )
+    generation: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime.datetime] = mapped_column(DateTime, index=True)
+
+
+class GoogleCalendarSelection(Base):
+    __tablename__ = "google_calendar_selections"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id", ondelete="CASCADE"), primary_key=True
+    )
+    calendar_id: Mapped[str] = mapped_column(String(1024), primary_key=True)
+    summary: Mapped[str] = mapped_column(String(1024), default="")
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+
+
+class GoogleEventImport(Base):
+    """Calendar membership for safe selected-calendar reconciliation."""
+    __tablename__ = "google_event_imports"
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), primary_key=True)
+    calendar_id: Mapped[str] = mapped_column(String(1024))

@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-from collections import OrderedDict
 from datetime import datetime, timezone
 from html import escape
 from zoneinfo import ZoneInfo
@@ -29,11 +28,8 @@ async def refresh_notifications(app, session, state, user, *, page=0, fresh=Fals
         return
     if fresh and all(item.delivered for item in pending):
         return  # The user may have handled the due item since collection.
-    # Several reminder offsets for one occurrence share one set of actions.
-    grouped = OrderedDict()
-    for item in pending:
-        grouped.setdefault(item.occurrence_id, item)
-    items = list(grouped.values())
+    # Each alert has independent actions: advance alerts cannot consume at-time alerts.
+    items = pending
     pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(max(0, page), pages - 1)
     lang = user.language or "en"
@@ -43,7 +39,9 @@ async def refresh_notifications(app, session, state, user, *, page=0, fresh=Fals
     for number, item in enumerate(items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE], start=page * PAGE_SIZE + 1):
         when = item.fire_utc.replace(tzinfo=UTC).astimezone(ZoneInfo(user.timezone or "UTC"))
         link = f'https://t.me/{app.bot.username}?start=event_{item.event_id}'
-        lines.append(f'{number}. <a href="{link}">{escape(item.title[:80])}</a> · {when:%Y-%m-%d %H:%M}')
+        lead = int((item.fire_utc - item.due_at).total_seconds() // 60)
+        label = ui(lang, "at_time") if lead == 0 else ui(lang, "before", n=lead)
+        lines.append(f'{number}. <a href="{link}">{escape(item.title[:80])}</a>\n{when:%d-%m-%Y %H:%M} · {label}')
         rows.append([(f'{number}. {ui(lang, "open_event")}', f"event:{item.event_id}")])
         rows.append([(ui(lang, "ack"), f"ack:{item.id}"), (ui(lang, "snooze"), f"snooze:{item.id}")])
     lines.append(ui(lang, "page", page=page + 1, pages=pages))

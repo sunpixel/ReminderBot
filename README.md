@@ -101,6 +101,7 @@ running multiple bot replicas.
 | `DB_PATH` | `schedule.sqlite3` | SQLite file, relative to the working directory |
 | `WIZARD_TIMEOUT_SECONDS` | `600` | Lifetime of an in-progress wizard |
 | `POLL_INTERVAL_SECONDS` | `30` | How often the persistent reminder queue is checked (seconds) |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_TOKEN_KEY` | Optional | Local read-only Google Calendar connection; see setup below |
 
 ## Current functionality
 
@@ -108,27 +109,60 @@ running multiple bot replicas.
   navigation. Processed commands and typed input are deleted when Telegram permits.
   `/start` also removes the old reply keyboard. Old, untracked chat history is not
   automatically purged.
-- `/start`: pick English, Russian, or Spanish, then a timezone. Settings show and
-  save language/timezone changes. Existing events retain their original timezone;
-  a new timezone applies to newly created events (or an event saved through Edit).
-- Create events with a guided flow or offline natural-language parsing in EN/RU/ES.
-  Explicit dates (`YYYY-MM-DD HH:MM`, `DD.MM.YYYY HH:MM`), weekday names, tomorrow,
-  and relative minutes are supported. Confirm before saving. No external AI service.
-- Choose once/daily/weekly/monthly recurrence and one reminder offset (at event
-  time, 10/30/60 minutes or one day before). Weekly/monthly repeats use the initial
-  date's weekday/day. Nonexistent DST times are rejected at entry; repeated clock
-  times use the first occurrence.
-- My events: up to 12 upcoming events per page, sorted by the next event time,
-  with previous/next buttons and owner-scoped details, Edit and confirmed Delete.
-  Edit replaces the event schedule; Delete removes the entire recurring series.
-- Persistent reminder polling, including overdue reminders after downtime.
-  A separate notification digest mentions the user, groups pending notifications
-  by event occurrence (newest arrival first), and links to event details. Up to
-  12 groups per page, with Acknowledge and Remind in 10 minutes per occurrence.
-- A new arrival deletes/replaces the previous digest with a non-silent message;
-  acknowledgment, snoozing and pagination edit it quietly. Acknowledging a recurring
-  event dismisses only that occurrence. Snoozes and tracked message IDs survive
-  restarts. Delivery failures retry on subsequent polling ticks.
+- `/start`: pick English, Russian, or Spanish, then a timezone. Existing events
+  retain their original timezone when your default timezone changes.
+- Guided creation includes optional multiline notes (up to 2500 characters),
+  date/time, recurrence, advance reminders, and confirmation before saving.
+  Offline natural-language creation supports EN/RU/ES; no external AI service.
+- Display dates use **DD-MM-YYYY HH:MM**. Explicit date entry also accepts
+  `YYYY-MM-DD HH:MM` and `DD.MM.YYYY HH:MM`, plus weekday/tomorrow/relative input.
+- Every event has a mandatory event-time reminder plus at least one advance
+  reminder (10 minutes by default). Choose preset intervals or enter 1–4 custom
+  positive minute values, e.g. `10, 60`. The event-time reminder cannot be disabled.
+- Choose once/daily/weekly/monthly recurrence. Nonexistent DST times are rejected;
+  repeated clock times use the first occurrence.
+- My events: 12 upcoming events per page, ordered by event time, with title first
+  and date second. Open details for full notes. **Edit** offers individual controls
+  for title, notes, date/time, timezone, recurrence, and advance reminders.
+  Title/notes edits preserve reminder state. Delete requires confirmation and
+  removes a manual event's whole recurring series.
+- A separate notification digest mentions the user and combines pending alerts,
+  newest arrival first, with 12 alerts per page and links to full event details.
+  Each alert has independent **Acknowledge** and **Remind in 10 minutes** controls:
+  handling an advance alert never suppresses the mandatory event-time alert.
+- New arrivals delete/replace the old digest with a non-silent message; other
+  actions edit it quietly. Snoozes, saved reminders, and tracked message IDs
+  survive restarts. Failed deliveries retry.
+- Every screen includes **Home / Cancel** to discard incomplete input without
+  deleting saved events.
+
+## Google Calendar (local test environment)
+
+Follow [GOOGLE_CALENDAR.md](GOOGLE_CALENDAR.md) to enable the Calendar API,
+configure a Google OAuth Web application client, and add the three optional
+Google settings to `python/.env`. Install updated dependencies, then restart the
+bot. No Google configuration is needed for ordinary manually created events.
+
+In Telegram, open **Settings → Calendars → Connect Google**. Open the connection
+link **on the computer running the bot**, authorize read-only access, return to
+Calendars, select calendars, and press **Sync now**. Automatic sync runs every
+five minutes while the bot is running.
+
+- Imports the rolling window from one day ago to 90 days ahead. Repeated syncs
+  update rather than duplicate events; complete snapshots reconcile cancellations
+  and missing events only within selected calendars and that window.
+- Recurring Google events are expanded into separate imported instances. All-day
+  events remind once at **09:00 in the calendar timezone**.
+- Edit imported event content in Google Calendar; bot advance reminders remain
+  configurable. This is **Google → bot only**, never writes back to Google.
+- Deselecting/disconnecting keeps imported events and their bot reminders.
+  Deleting an imported event in the bot does not delete it in Google, so it can
+  return on a later sync while that calendar remains selected.
+- Phone events must belong to a calendar synchronized with the connected Google
+  account. This does not directly read iCloud-only or device-only calendars.
+- The OAuth callback listens only on `127.0.0.1:8080`, using
+  `http://localhost:8080/oauth/google/callback`. Opening the sign-in link on a
+  phone will not work in this local setup. No public callback server is started.
 
 Run only one polling process per token and database. Telegram notification/mute
 settings control popups. Telegram may refuse deleting old messages; this can

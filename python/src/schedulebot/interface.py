@@ -95,7 +95,7 @@ async def show_settings(bot, session, state, user):
     lang = user.language or "en"
     text = f'{t(lang, "settings_title")}\n\n{t(lang, "settings_language")}: {SUPPORTED_LANGUAGES.get(lang, lang)}\n{t(lang, "settings_timezone")}: {user.timezone or "—"}'
     await render(bot, session, state, text, keyboard([
-        [(t(lang, "settings_language"), "open:lang"), (t(lang, "settings_timezone"), "open:tz")], back(lang),
+        [(t(lang, "settings_language"), "open:lang"), (t(lang, "settings_timezone"), "open:tz")], [(ui(lang, "calendars"), "calendars")], back(lang),
     ]))
 
 
@@ -116,7 +116,7 @@ async def show_events(bot, session, state, user, page=0):
     lines = [t(lang, "myevents_list_header") if events else t(lang, "myevents_empty")]
     for item in events:
         when = item.next_fire_utc.replace(tzinfo=UTC).astimezone(ZoneInfo(item.timezone))
-        label = f'{when:%Y-%m-%d %H:%M} · {item.title[:60]}'
+        label = f'{item.title[:60]} | {when:%d-%m-%Y %H:%M}'
         rows.append([(label, f"event:{item.id}")])
     lines.append(ui(lang, "page", page=page + 1, pages=pages))
     nav = []
@@ -131,9 +131,9 @@ async def show_events(bot, session, state, user, page=0):
 
 
 def event_summary(item, lang):
-    return ui(lang, "summary", title=item.title, when=item.local_datetime.strftime("%Y-%m-%d %H:%M"),
+    return ui(lang, "summary", title=item.title, when=item.local_datetime.strftime("%d-%m-%Y %H:%M"),
               zone=item.timezone, repeat=t(lang, f"rec_{item.recurrence}"),
-              lead=ui(lang, "before", n=item.reminder_minutes) if item.reminder_minutes else ui(lang, "at_time"))
+              lead=reminder_summary(lang, tuple(-o for o in item.reminder_offsets if o < 0))) + "\n\n" + ui(lang, "notes_label") + ":\n" + (item.detail or "—")
 
 
 async def show_event(bot, session, state, user, event_id):
@@ -155,7 +155,7 @@ async def show_event(bot, session, state, user, event_id):
 
 def parse_when(text, lang, zone):
     """Explicit dates first; then the existing offline EN/RU/ES parser."""
-    for fmt in ("%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M", "%d.%m %H:%M"):
+    for fmt in ("%d-%m-%Y %H:%M", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M", "%d.%m %H:%M"):
         try:
             local = datetime.strptime(text.strip(), fmt)
             if fmt == "%d.%m %H:%M":
@@ -183,6 +183,13 @@ async def wizard_screen(bot, session, state, user, wizard):
         text = t(lang, "event_title_prompt")
     elif step == "description":
         text = ui(lang, "description")
+    elif step == "notes":
+        text = ui(lang, "notes")
+        rows = [[(ui(lang, "clear" if data.get("field") else "skip"), "notes:skip")]]
+    elif step == "zone":
+        text = ui(lang, "zone_prompt")
+    elif step == "custom_reminder":
+        text = ui(lang, "custom_prompt")
     elif step == "when":
         text = ui(lang, "when")
         rows = [[("+10 min", "quick:10"), ("+1 h", "quick:60")]]
@@ -190,15 +197,14 @@ async def wizard_screen(bot, session, state, user, wizard):
         text = t(lang, "pick_recurrence")
         rows = [[(t(lang, f"rec_{rec}"), f"rec:{rec}")] for rec in ("none", "daily", "weekly", "monthly")]
     elif step == "reminder":
-        text = ui(lang, "reminder")
-        rows = [[(ui(lang, "at_time") if n == 0 else ui(lang, "before", n=n), f"lead:{n}")]
-                for n in (0, 10, 30, 60, 1440)]
+        text = ui(lang, "reminder_policy")
+        rows = [[(ui(lang, "before", n=n), f"lead:{n}")] for n in (10, 30, 60, 1440)]
+        rows.append([(ui(lang, "custom"), "lead:custom")])
     elif step == "confirm":
-        text = ui(lang, "summary", title=data["title"], when=data["local_datetime"].strftime("%Y-%m-%d %H:%M"),
-                  zone=user.timezone, repeat=t(lang, f'rec_{data["recurrence"]}'),
-                  lead=ui(lang, "before", n=data["reminder_minutes"]) if data["reminder_minutes"] else ui(lang, "at_time"))
-        if data.get("event_id"):
-            text = ui(lang, "edit_note") + "\n\n" + text
+        text = ui(lang, "summary", title=data["title"], when=data["local_datetime"].strftime("%d-%m-%Y %H:%M"),
+                  zone=data.get("timezone", user.timezone), repeat=t(lang, f'rec_{data["recurrence"]}'),
+                  lead=reminder_summary(lang, data.get("advance_minutes", (10,))))
+        text += "\n\n" + ui(lang, "notes_label") + ":\n" + (data.get("detail") or "—")
         rows = [[(t(lang, "confirm_save"), "save")]]
     else:
         return
@@ -381,50 +387,61 @@ async def route(update, context, session: AsyncSession, state, user, wizards):
             await refresh_notifications(context.application, session, state, user, fresh=False)
             await show_events(bot, session, state, user)
         elif kind == "edit":
-            wizards.start(uid, "event", {"event_id": ident, "title": item.title})
-            wizards.update(uid, step="title")
-            await wizard_screen(bot, session, state, user, wizards.get(uid))
+            await show_editor(bot, session, state, user, item)
+    elif action and action.startswith("field:"):
+        await start_field_edit(bot, session, state, user, wizards, action)
+    elif action == "calendars" or (action and action.startswith("google:")):
+        wizards.cancel(uid)
+        await calendar_action(context.application, session, state, user, action)
     elif action == "create":
         wizards.cancel(uid)
         await render(bot, session, state, ui(lang, "create_mode"), keyboard([
             [(ui(lang, "guided"), "mode:guided"), (ui(lang, "free_text"), "mode:text")], back(lang),
         ]))
     elif action in ("mode:guided", "mode:text"):
-        wizards.start(uid, "event")
+        wizards.start(uid, "event", {"timezone": user.timezone, "detail": ""})
         wizards.update(uid, step="title" if action == "mode:guided" else "description")
         await wizard_screen(bot, session, state, user, wizards.get(uid))
-    elif action and (action.startswith(("quick:", "rec:", "lead:")) or action == "save"):
+    elif action and (action.startswith(("quick:", "rec:", "lead:", "notes:")) or action == "save"):
         if not st or st.kind != "event":
             await show_home(bot, session, state, user, ui(lang, "expired"))
             return
-        if action.startswith("quick:") and st.step == "when":
+        if action == "notes:skip" and st.step == "notes":
+            wizards.update(uid, detail="", step="confirm" if st.data.get("field") else "when")
+        elif action == "lead:custom" and st.step == "reminder":
+            wizards.update(uid, step="custom_reminder")
+        elif action.startswith("quick:") and st.step == "when":
             if action not in ("quick:10", "quick:60"):
                 return
-            local = (datetime.now(UTC) + timedelta(minutes=int(action[6:]))).astimezone(ZoneInfo(user.timezone)).replace(tzinfo=None, second=0, microsecond=0)
-            wizards.update(uid, local_datetime=local, step="recurrence")
+            local = (datetime.now(UTC) + timedelta(minutes=int(action[6:]))).astimezone(ZoneInfo(st.data.get("timezone", user.timezone))).replace(tzinfo=None, second=0, microsecond=0)
+            wizards.update(uid, local_datetime=local, step="confirm" if st.data.get("field") else "recurrence")
         elif action.startswith("rec:") and st.step == "recurrence":
             if action[4:] not in ("none", "daily", "weekly", "monthly"):
                 return
-            wizards.update(uid, recurrence=action[4:], step="reminder")
+            wizards.update(uid, recurrence=action[4:], step="confirm" if st.data.get("field") else "reminder")
         elif action.startswith("lead:") and st.step == "reminder":
             if action[5:] not in ("0", "10", "30", "60", "1440"):
                 return
-            wizards.update(uid, reminder_minutes=int(action[5:]), step="confirm")
+            wizards.update(uid, advance_minutes=(int(action[5:]) or 10,), step="confirm")
         elif action == "save" and st.step == "confirm":
-            if not valid_local(st.data["local_datetime"], user.timezone):
+            data = dict(st.data)
+            event_id = data.pop("event_id", None)
+            field = data.pop("field", None)
+            zone = data.get("timezone", user.timezone)
+            if (not field or field in ("when", "zone")) and not valid_local(data["local_datetime"], zone):
                 wizards.update(uid, step="when")
                 await render(bot, session, state, ui(lang, "invalid_when"), keyboard([back(lang)]))
                 return
-            data = dict(st.data)
-            event_id = data.pop("event_id", None)
             if event_id:
-                saved = await service.update_event(session, uid, event_id, timezone=user.timezone, **data)
+                keys = {"title": ("title",), "notes": ("detail",), "when": ("local_datetime",),
+                        "zone": ("timezone",), "recurrence": ("recurrence",), "reminder": ("advance_minutes",)}[field]
+                saved = await service.patch_event(session, uid, event_id, **{key: data[key] for key in keys})
                 if saved is None:
                     wizards.cancel(uid)
                     await show_home(bot, session, state, user, ui(lang, "not_found"))
                     return
             else:
-                saved = await service.create_event(session, uid, timezone=user.timezone, **data)
+                saved = await service.create_event(session, uid, **data)
             await session.commit()
             wizards.cancel(uid)
             from .delivery import refresh_notifications
@@ -434,7 +451,7 @@ async def route(update, context, session: AsyncSession, state, user, wizards):
         await wizard_screen(bot, session, state, user, st)
     elif not action and text:
         if not st:
-            wizards.start(uid, "event")
+            wizards.start(uid, "event", {"timezone": user.timezone, "detail": ""})
             wizards.update(uid, step="description")
             st = wizards.get(uid)
         if st.kind != "event":
@@ -443,7 +460,27 @@ async def route(update, context, session: AsyncSession, state, user, wizards):
             if not 1 <= len(text) <= 200:
                 await render(bot, session, state, ui(lang, "title_invalid"), keyboard([back(lang)]))
                 return
-            wizards.update(uid, title=text, step="when")
+            wizards.update(uid, title=text, step="confirm" if st.data.get("field") else "notes")
+        elif st.step == "notes":
+            if len(text) > 2500:
+                await render(bot, session, state, ui(lang, "notes_invalid"), keyboard([back(lang)]))
+                return
+            wizards.update(uid, detail=text, step="confirm" if st.data.get("field") else "when")
+        elif st.step == "zone":
+            try:
+                ZoneInfo(text)
+            except (KeyError, ValueError):
+                await render(bot, session, state, ui(lang, "zone_prompt"), keyboard([back(lang)]))
+                return
+            wizards.update(uid, timezone=text, step="confirm")
+        elif st.step == "custom_reminder":
+            try:
+                advances = tuple(int(n.strip()) for n in text.split(","))
+                advances = service._advances(advances)
+            except ValueError:
+                await render(bot, session, state, ui(lang, "custom_prompt"), keyboard([back(lang)]))
+                return
+            wizards.update(uid, advance_minutes=advances, step="confirm")
         elif st.step == "description":
             parsed = parse_event_input(text, lang, datetime.now(UTC), ZoneInfo(user.timezone))
             title = parsed.title
@@ -457,9 +494,107 @@ async def route(update, context, session: AsyncSession, state, user, wizards):
             else:
                 wizards.update(uid, step="when")
         elif st.step == "when":
-            local = parse_when(text, lang, user.timezone)
-            if not valid_local(local, user.timezone):
+            local = parse_when(text, lang, st.data.get("timezone", user.timezone))
+            if not valid_local(local, st.data.get("timezone", user.timezone)):
                 await render(bot, session, state, ui(lang, "invalid_when") + "\n\n" + ui(lang, "when"), keyboard([back(lang)]))
                 return
-            wizards.update(uid, local_datetime=local, step="recurrence")
+            wizards.update(uid, local_datetime=local, step="confirm" if st.data.get("field") else "recurrence")
         await wizard_screen(bot, session, state, user, st)
+
+
+def reminder_summary(lang, advances):
+    return " + ".join([ui(lang, "at_time"), *[ui(lang, "before", n=n) for n in advances]])
+
+
+async def show_editor(bot, session, state, user, item):
+    lang = user.language or "en"
+    fields = ("reminder",) if item.source == "google" else ("title", "notes", "when", "zone", "recurrence", "reminder")
+    labels = {"notes": "notes_label", **{name: "field_" + name for name in fields if name != "notes"}}
+    text = ui(lang, "google_owned") if item.source == "google" else ui(lang, "edit_fields")
+    await render(bot, session, state, text, keyboard([
+        [(ui(lang, labels[name]), f"field:{item.id}:{name}")] for name in fields
+    ] + [back(lang, f"event:{item.id}")]))
+
+
+async def start_field_edit(bot, session, state, user, wizards, action):
+    parts = action.split(":")
+    if len(parts) != 3 or not parts[1].isdigit():
+        return
+    field = parts[2]
+    if field not in ("title", "notes", "when", "zone", "recurrence", "reminder"):
+        return
+    item = await service.get_event(session, user.telegram_id, int(parts[1]))
+    if item is None:
+        await show_home(bot, session, state, user, ui(user.language or "en", "not_found"))
+        return
+    if item.source == "google" and field != "reminder":
+        await show_editor(bot, session, state, user, item)
+        return
+    wizards.start(user.telegram_id, "event", dict(event_id=item.id, field=field, title=item.title,
+        detail=item.detail, local_datetime=item.local_datetime, timezone=item.timezone, recurrence=item.recurrence,
+        advance_minutes=tuple(-o for o in item.reminder_offsets if o < 0) or (10,)))
+    wizards.update(user.telegram_id, step=field)
+    await wizard_screen(bot, session, state, user, wizards.get(user.telegram_id))
+
+
+async def calendar_action(app, session, state, user, action):
+    from .google_calendar import CalendarError
+    from .models import GoogleCredential
+    from .calendar_sync import reconcile_snapshot
+    lang, uid = user.language or "en", user.telegram_id
+    integration = app.bot_data["calendars"]
+    if not integration.enabled:
+        await render(app.bot, session, state, ui(lang, "google_disabled"), keyboard([back(lang, "settings")]))
+        return
+    try:
+        await session.commit()
+        if action == "google:connect":
+            url = await integration.connect_url(uid)
+            markup = Markup([[Button(ui(lang, "connect_google"), url=url)],
+                             [Button(ui(lang, "calendars"), callback_data="calendars")]])
+            await render(app.bot, session, state, ui(lang, "google_connect"), markup)
+            return
+        if action == "google:disconnect":
+            await render(app.bot, session, state, ui(lang, "disconnect_confirm"), keyboard([
+                [(t(lang, "btn_yes"), "google:confirm_disconnect")], back(lang, "calendars")]))
+            return
+        if action == "google:confirm_disconnect":
+            await integration.disconnect(uid)
+            await render(app.bot, session, state, ui(lang, "disconnected"), keyboard([back(lang, "settings")]))
+            return
+        credential = await session.get(GoogleCredential, uid)
+        await session.commit()
+        if credential is None or not credential.refresh_token:
+            await render(app.bot, session, state, ui(lang, "calendars"), keyboard([
+                [(ui(lang, "connect_google"), "google:connect")], back(lang, "settings")]))
+            return
+        if action == "google:sync":
+            snapshot = await integration.snapshot(uid)
+            await reconcile_snapshot(session, uid, snapshot)
+            await session.commit()
+            from .delivery import refresh_notifications
+            await refresh_notifications(app, session, state, user)
+        calendars = await integration.calendars(uid)
+        if action.startswith("google:toggle:"):
+            index = action.split(":")[-1]
+            # The ID mapping belongs to the displayed screen, not a newly fetched
+            # list whose ordering can change between the click and request.
+            mapping = app.bot_data.setdefault("calendar_choices", {}).get(uid, {})
+            calendar_id = mapping.get(index)
+            target = next((c for c in calendars if c.id == calendar_id), None)
+            if target is not None:
+                await integration.select_calendar(uid, target.id, not target.selected)
+                calendars = await integration.calendars(uid)
+        page_text = ui(lang, "synced") + "\n\n" if action == "google:sync" else ""
+        rows, mapping = [], {}
+        for index, calendar in enumerate(calendars):
+            mapping[str(index)] = calendar.id
+            rows.append([(("✓ " if calendar.selected else "○ ") + calendar.summary[:60], f"google:toggle:{index}")])
+        app.bot_data.setdefault("calendar_choices", {})[uid] = mapping
+        rows += [[(ui(lang, "sync_now"), "google:sync")],
+                 [(ui(lang, "disconnect_google"), "google:disconnect")], back(lang, "settings")]
+        await render(app.bot, session, state, page_text + ui(lang, "calendar_select"), keyboard(rows))
+    except CalendarError:
+        await session.rollback()
+        await render(app.bot, session, state, ui(lang, "google_error"), keyboard([
+            [(ui(lang, "connect_google"), "google:connect")], back(lang, "settings")]))

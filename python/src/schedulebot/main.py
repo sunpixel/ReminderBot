@@ -10,6 +10,8 @@ from telegram.ext import (
 )
 
 from .config import Settings, load_settings
+from .google_calendar import CalendarIntegration
+from .calendar_sync import calendar_loop
 from .db import init_db, make_engine, session_factory
 from .delivery import delivery_loop
 from .interface import handle_update
@@ -20,15 +22,21 @@ logger = logging.getLogger(__name__)
 
 async def _post_init(application: Application) -> None:
     await init_db(application.bot_data["engine"])
+    calendars = application.bot_data["calendars"]
+    await calendars.start()
+    if calendars.enabled:
+        application.bot_data["calendar_task"] = asyncio.create_task(calendar_loop(application))
     application.bot_data["delivery_task"] = asyncio.create_task(delivery_loop(application))
 
 
 async def _post_stop(application: Application) -> None:
-    task = application.bot_data.pop("delivery_task", None)
-    if task is not None:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+    for name in ("delivery_task", "calendar_task"):
+        task = application.bot_data.pop(name, None)
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+    await application.bot_data["calendars"].stop()
 
 
 async def _post_shutdown(application: Application) -> None:
@@ -61,6 +69,7 @@ def build_application(settings: Settings, *, bot: Bot | None = None) -> Applicat
         wizards=WizardStore(timeout_seconds=settings.wizard_timeout_seconds),
     )
 
+    application.bot_data["calendars"] = CalendarIntegration(settings, application.bot_data["sessions"])
     application.add_handler(CallbackQueryHandler(handle_update))
     application.add_handler(MessageHandler(filters.TEXT, handle_update))
     application.add_error_handler(_on_error)

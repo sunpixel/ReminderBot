@@ -12,6 +12,14 @@ class Settings:
     db_path: str = "schedule.sqlite3"
     poll_interval_seconds: int = 30
     wizard_timeout_seconds: int = 600
+    # Empty settings disable the optional local-only Google integration.
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_token_key: str = ""
+
+    @property
+    def google_enabled(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.google_token_key)
 
 
 def load_settings() -> Settings:
@@ -30,4 +38,7 @@ def load_settings() -> Settings:
         db_path=os.environ.get("DB_PATH", "schedule.sqlite3"),
         poll_interval_seconds=int(os.environ.get("POLL_INTERVAL_SECONDS", "30")),
         wizard_timeout_seconds=int(os.environ.get("WIZARD_TIMEOUT_SECONDS", "600")),
+        google_client_id=os.environ.get("GOOGLE_CLIENT_ID", "").strip(),
+        google_client_secret=os.environ.get("GOOGLE_CLIENT_SECRET", "").strip(),
+        google_token_key=os.environ.get("GOOGLE_TOKEN_KEY", "").strip(),
     )

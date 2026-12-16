@@ -112,17 +112,19 @@ async def test_due_before_event_and_exact_boundary_retry_safe(factory):
         notification_id = ready[0].id
     async with factory() as session:
         ready = await service.collect_due(session, NOW)
-        assert [item.id for item in ready] == [notification_id]
+        assert len(ready) == 2
+        assert notification_id in {item.id for item in ready}
         assert await count(session, Occurrence) == 1
-        assert await count(session, Notification) == 1
-        assert await service.mark_delivered(session, 1, notification_id,
-                                            version=ready[0].delivery_version)
+        assert await count(session, Notification) == 2
+        for item in ready:
+            assert await service.mark_delivered(session, 1, item.id,
+                                                version=item.delivery_version)
         await session.commit()
     async with factory() as session:
         assert await service.collect_due(session, NOW + dt.timedelta(days=1)) == []
         pending = await service.list_pending(session, 1, NOW + dt.timedelta(days=1))
-        assert len(pending) == 1
-        assert pending[0].delivered
+        assert len(pending) == 2
+        assert all(item.delivered for item in pending)
         assert await service.list_pending(session, 2, NOW) == []
         assert not await service.mark_delivered(session, 2, notification_id, version=0)
 
@@ -135,17 +137,18 @@ async def test_downtime_catches_every_occurrence_newest_first(factory):
     async with factory() as session:
         ready = await service.collect_due(session, poll)
         assert [item.fire_utc for item in ready] == [
-            NOW + dt.timedelta(days=i) for i in reversed(range(4))
+            NOW + dt.timedelta(days=i) for i in reversed(range(4)) for _ in range(2)
         ]
         assert [item.arrived_at for item in ready] == [
-            NOW + dt.timedelta(days=i, minutes=-60) for i in reversed(range(4))
+            NOW + dt.timedelta(days=i, minutes=offset)
+            for i in reversed(range(4)) for offset in (0, -60)
         ]
         ids = [item.id for item in ready]
         await session.commit()
     async with factory() as session:
         assert [item.id for item in await service.collect_due(session, poll)] == ids
         assert await count(session, Occurrence) == 4
-        assert await count(session, Notification) == 4
+        assert await count(session, Notification) == 8
 
 
 @pytest.mark.parametrize("recurrence,first,poll,expected", [
@@ -160,8 +163,8 @@ async def test_recurring_uses_existing_engine(factory, recurrence, first, poll, 
     async with factory() as session:
         await create(session, at=first, recurrence=recurrence)
         ready = await service.collect_due(session, poll)
-        assert sorted(item.fire_utc for item in ready) == expected
-        assert len(await service.collect_due(session, poll)) == len(expected)
+        assert sorted(item.fire_utc for item in ready) == sorted(expected * 2)
+        assert len(await service.collect_due(session, poll)) == 2 * len(expected)
 
 
 @pytest.mark.parametrize("first,poll,expected", [
@@ -175,13 +178,12 @@ async def test_service_dst_wall_time_and_ambiguous_hour(factory, first, poll, ex
     async with factory() as session:
         await create(session, at=first, timezone="Europe/Berlin", recurrence="daily")
         ready = await service.collect_due(session, poll)
-        assert sorted(item.fire_utc for item in ready) == expected
+        assert sorted(item.fire_utc for item in ready) == sorted(expected * 2)
 
 
-async def test_acknowledges_only_one_occurrence_and_all_its_reminders(factory):
+async def test_acknowledges_only_one_notification(factory):
     async with factory() as session:
         event = await create(session, recurrence="daily", reminder_minutes=30)
-        session.add(Reminder(event_id=event.id, offset_minutes=0))
         ready = await service.collect_due(session, NOW + dt.timedelta(days=1))
         assert len(ready) == 4
         selected = ready[0]
@@ -191,32 +193,34 @@ async def test_acknowledges_only_one_occurrence_and_all_its_reminders(factory):
         await session.commit()
     async with factory() as session:
         pending = await service.list_pending(session, 1, NOW + dt.timedelta(days=1))
-        assert len(pending) == 2
-        assert all(item.occurrence_id != selected.occurrence_id for item in pending)
+        assert len(pending) == 3
+        assert selected.id not in {item.id for item in pending}
+        assert any(item.occurrence_id == selected.occurrence_id for item in pending)
         ready = await service.collect_due(session, NOW + dt.timedelta(days=2))
-        assert len(ready) == 4  # old unacknowledged + next day's two
-        assert all(item.occurrence_id != selected.occurrence_id for item in ready)
+        assert len(ready) == 5  # three unacknowledged + next day's two
+        assert selected.id not in {item.id for item in ready}
         assert not await service.snooze(session, 1, selected.id, NOW)
 
 
-async def test_snooze_persists_hides_occurrence_and_stale_send_cannot_consume(factory):
+async def test_snooze_persists_hides_only_selected_and_stale_send_cannot_consume(factory):
     async with factory() as session:
         event = await create(session, reminder_minutes=1)
-        session.add(Reminder(event_id=event.id, offset_minutes=0))
         ready = await service.collect_due(session, NOW)
         assert len(ready) == 2
-        selected = ready[0]
+        selected, sibling = ready
         assert await service.mark_delivered(session, 1, selected.id, version=0)
         assert not await service.snooze(session, 2, selected.id, NOW)
         assert await service.snooze(session, 1, selected.id, NOW)
         assert not await service.mark_delivered(session, 1, selected.id, version=0)
-        assert await service.list_pending(session, 1, NOW) == []
+        assert [item.id for item in await service.list_pending(session, 1, NOW)] == [sibling.id]
+        assert await service.mark_delivered(session, 1, sibling.id, version=0)
         await session.commit()
     async with factory() as session:
         assert await service.collect_due(session, NOW + dt.timedelta(minutes=9, seconds=59)) == []
         expiry = NOW + dt.timedelta(minutes=10)
         ready = await service.collect_due(session, expiry)
-        assert len(ready) == 2
+        assert len(ready) == 1
+        assert ready[0].id == selected.id
         assert all(item.delivery_version == 1 and not item.delivered for item in ready)
         assert all(item.arrived_at == expiry and item.snoozed_until is None for item in ready)
         assert all(item.due_at <= NOW for item in ready)
@@ -225,22 +229,32 @@ async def test_snooze_persists_hides_occurrence_and_stale_send_cannot_consume(fa
         await session.commit()
     async with factory() as session:
         ready = await service.collect_due(session, NOW + dt.timedelta(minutes=11))
-        assert len(ready) == 1
-        assert ready[0].arrived_at == expiry
+        assert ready == []
         assert len(await service.list_pending(session, 1, NOW + dt.timedelta(minutes=11))) == 2
 
 
-async def test_snooze_also_hides_later_reminders_for_same_occurrence(factory):
+@pytest.mark.parametrize("action", ["acknowledge", "snooze"])
+async def test_advance_action_does_not_suppress_at_time(factory, action):
+    before = NOW - dt.timedelta(minutes=5)
     async with factory() as session:
-        event = await create(session, reminder_minutes=5)
-        session.add(Reminder(event_id=event.id, offset_minutes=0))
-        before = NOW - dt.timedelta(minutes=5)
-        ready = await service.collect_due(session, before)
+        await create(session, reminder_minutes=5)
+        advance = (await service.collect_due(session, before))[0]
+        if action == "acknowledge":
+            assert await service.acknowledge(session, 1, advance.id)
+        else:
+            assert await service.snooze(session, 1, advance.id, before)
+        await session.commit()
+    async with factory() as session:
+        ready = await service.collect_due(session, NOW)
         assert len(ready) == 1
-        assert await service.snooze(session, 1, ready[0].id, before)
-        assert await service.collect_due(session, NOW) == []
-        assert await service.list_pending(session, 1, NOW) == []
-        assert len(await service.collect_due(session, NOW + dt.timedelta(minutes=5))) == 2
+        assert ready[0].id != advance.id
+        assert ready[0].occurrence_id == advance.occurrence_id
+        assert ready[0].due_at == ready[0].arrived_at == NOW
+        assert [item.id for item in await service.list_pending(session, 1, NOW)] == [ready[0].id]
+        if action == "snooze":
+            ready = await service.collect_due(session, NOW + dt.timedelta(minutes=5))
+            assert len(ready) == 2
+            assert next(item for item in ready if item.id == advance.id).delivery_version == 1
 
 
 async def test_cosmetic_edit_preserves_snooze_and_schedule_edit_removes_stale(factory):
@@ -250,18 +264,19 @@ async def test_cosmetic_edit_preserves_snooze_and_schedule_edit_removes_stale(fa
         assert await service.snooze(session, 1, item.id, NOW)
         await service.update_event(session, 1, event.id, title="Renamed", local_datetime=NOW,
                                    timezone="UTC", recurrence="daily", reminder_minutes=30)
-        assert await service.collect_due(session, NOW) == []
+        assert len(await service.collect_due(session, NOW)) == 1
         assert (await session.get(Notification, item.id)).snoozed_until == NOW + dt.timedelta(minutes=10)
         ready = await service.collect_due(session, NOW + dt.timedelta(minutes=10))
         assert ready[0].title == "Renamed"
-        assert await service.acknowledge(session, 1, item.id)
-        # Changing the lead regenerates pending occurrences but not acknowledged instants.
+        # Changing the lead regenerates pending occurrences with fresh offsets.
         await service.update_event(session, 1, event.id, title="Changed", local_datetime=NOW,
                                    timezone="UTC", recurrence="daily", reminder_minutes=60)
-        assert await service.collect_due(session, NOW) == []
+        regenerated = await service.collect_due(session, NOW)
+        assert {entry.due_at for entry in regenerated} == {NOW, NOW - dt.timedelta(hours=1)}
         ready = await service.collect_due(session, NOW + dt.timedelta(days=1))
-        assert len(ready) == 1
-        assert ready[0].due_at == NOW + dt.timedelta(days=1, hours=-1)
+        assert len(ready) == 4
+        assert {entry.due_at for entry in ready} == {NOW, NOW - dt.timedelta(hours=1),
+            NOW + dt.timedelta(days=1), NOW + dt.timedelta(days=1, hours=-1)}
         # Moving a series drops its stale pending reminders.
         await service.update_event(session, 1, event.id, title="Moved",
                                    local_datetime=NOW + dt.timedelta(days=2), timezone="UTC")
@@ -313,7 +328,7 @@ async def test_helpers_do_not_commit_caller_transaction(factory):
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"title": " "}, {"title": "x" * 201}, {"detail": "x" * 501},
+    {"title": " "}, {"title": "x" * 201}, {"detail": "x" * 2501},
     {"recurrence": "yearly"}, {"reminder_minutes": -1}, {"reminder_minutes": True},
     {"reminder_minutes": 0.5}, {"reminder_minutes": 525601}, {"timezone": "Bogus/Zone"},
     {"local_datetime": NOW.replace(tzinfo=dt.timezone.utc)},
@@ -340,8 +355,8 @@ async def test_aware_now_normalizes_to_utc(factory):
     async with factory() as session:
         await create(session)
         now = NOW.replace(hour=12, tzinfo=dt.timezone(dt.timedelta(hours=3)))
-        assert len(await service.collect_due(session, now)) == 1
-        assert len(await service.list_pending(session, 1, now)) == 1
+        assert len(await service.collect_due(session, now)) == 2
+        assert len(await service.list_pending(session, 1, now)) == 2
 
 
 async def test_additive_bootstrap_preserves_legacy_schema_data_and_sent_links(tmp_path):
@@ -382,11 +397,11 @@ async def test_additive_bootstrap_preserves_legacy_schema_data_and_sent_links(tm
     factory = session_factory(engine)
     async with factory() as session:
         ready = await service.collect_due(session, NOW + dt.timedelta(days=1))
-        assert len(ready) == 1
-        assert ready[0].fire_utc == NOW + dt.timedelta(days=1)
+        assert len(ready) == 3
+        assert {entry.fire_utc for entry in ready} == {NOW, NOW + dt.timedelta(days=1)}
         pending = await service.list_pending(session, 1, NOW + dt.timedelta(days=1))
-        assert len(pending) == 2
-        assert pending[1].delivered  # old successful delivery imported, no resend
+        assert len(pending) == 4
+        assert pending[-1].delivered  # old successful delivery imported, no resend
         assert (await session.get(EventSchedule, event.id)).timezone == "Europe/Berlin"
         # Explicit per-event timezone does not drift with later user preference edits.
         user = await session.get(User, 1)
@@ -398,8 +413,8 @@ async def test_additive_bootstrap_preserves_legacy_schema_data_and_sent_links(tm
     engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
     await init_db(engine)
     async with session_factory(engine)() as session:
-        assert len(await service.collect_due(session, NOW + dt.timedelta(days=1))) == 1
-        assert await count(session, Notification) == 2
+        assert len(await service.collect_due(session, NOW + dt.timedelta(days=1))) == 3
+        assert await count(session, Notification) == 4
     await engine.dispose()
 
 
@@ -423,10 +438,10 @@ async def test_lead_longer_than_interval_materializes_future_events(factory):
         await create(session, recurrence="daily", reminder_minutes=2 * 24 * 60)
         ready = await service.collect_due(session, NOW)
         assert [item.fire_utc for item in ready] == [
-            NOW + dt.timedelta(days=i) for i in [2, 1, 0]
+            NOW + dt.timedelta(days=i) for i in [2, 0, 1, 0]
         ]
         assert all(item.due_at <= NOW for item in ready)
-        assert len(await service.collect_due(session, NOW)) == 3
+        assert len(await service.collect_due(session, NOW)) == 4
 
 
 async def test_cancelled_legacy_occurrence_never_becomes_pending(factory):
@@ -449,8 +464,10 @@ async def test_failed_delivery_commit_and_ack_are_durable(factory):
         await session.rollback()
     async with factory() as session:
         ready = await service.collect_due(session, NOW)
-        assert [entry.id for entry in ready] == [item.id]
-        assert await service.acknowledge(session, 1, item.id)
+        assert item.id in {entry.id for entry in ready}
+        assert len(ready) == 2
+        for entry in ready:
+            assert await service.acknowledge(session, 1, entry.id)
         await session.commit()
     async with factory() as session:
         assert await service.collect_due(session, NOW) == []
@@ -461,7 +478,6 @@ async def test_failed_delivery_commit_and_ack_are_durable(factory):
 async def test_pending_refresh_matures_snooze_without_collector_tick(factory):
     async with factory() as session:
         event = await create(session, reminder_minutes=30)
-        session.add(Reminder(event_id=event.id, offset_minutes=0))
         before = NOW - dt.timedelta(minutes=30)
         item = (await service.collect_due(session, before))[0]
         assert await service.snooze(session, 1, item.id, before)
@@ -476,3 +492,24 @@ async def test_pending_refresh_matures_snooze_without_collector_tick(factory):
         assert len(pending) == 2
         assert pending[0].due_at == NOW
         assert pending[0].arrived_at == NOW
+
+
+@pytest.mark.parametrize("minutes", [0, 10, 30])
+async def test_create_has_exactly_one_at_time_and_one_advance(factory, minutes):
+    async with factory() as session:
+        event = await create(session, reminder_minutes=minutes)
+        offsets = list(await session.scalars(select(Reminder.offset_minutes).where(
+            Reminder.event_id == event.id).order_by(Reminder.offset_minutes)))
+        assert offsets == [-(minutes or 10), 0]
+        assert event.reminder_offsets == tuple(offsets)
+        assert event.reminder_minutes == (minutes or 10)
+
+
+async def test_schedule_edit_does_not_replay_fully_acknowledged_occurrence(factory):
+    async with factory() as session:
+        event = await create(session, recurrence="daily", reminder_minutes=30)
+        for item in await service.collect_due(session, NOW):
+            assert await service.acknowledge(session, 1, item.id)
+        await service.update_event(session, 1, event.id, title=event.title,
+            local_datetime=NOW, timezone="UTC", recurrence="daily", reminder_minutes=60)
+        assert await service.collect_due(session, NOW) == []

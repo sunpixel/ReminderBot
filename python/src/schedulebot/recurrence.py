@@ -73,9 +73,10 @@ def next_occurrence(
     day-of-month intent.
     """
     for cand in _candidates(event, tz):
-        if prev is not None and cand <= prev:
+        instant = cand.astimezone(dt.timezone.utc)
+        if prev is not None and instant <= prev.astimezone(dt.timezone.utc):
             continue
-        if cand > after:
+        if instant > after.astimezone(dt.timezone.utc):
             return cand
     return None
 
@@ -95,18 +96,21 @@ def materialize_occurrences(
     """
     if now is None:
         now = dt.datetime.now(dt.timezone.utc)
-    now_local = now.astimezone(tz)
-    horizon_local = horizon.astimezone(tz)
+    # Compare instants, not same-zone wall times: fold=0/fold=1 compare
+    # equal under Python datetime despite representing different instants.
+    now_utc = now.astimezone(dt.timezone.utc)
+    horizon_utc = horizon.astimezone(dt.timezone.utc)
     existing = set()
     for f in existing_fires:
         if f.tzinfo is None:
             f = f.replace(tzinfo=dt.timezone.utc)
-        existing.add(f.astimezone(tz))
+        existing.add(f.astimezone(dt.timezone.utc))
     out = []
     for cand in _candidates(event, tz):
-        if cand > horizon_local:
+        instant = cand.astimezone(dt.timezone.utc)
+        if instant > horizon_utc:
             break
-        if cand < now_local or cand in existing:
+        if instant < now_utc or instant in existing:
             continue
         out.append(cand)
     return out

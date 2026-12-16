@@ -13,8 +13,8 @@ A failed send remains retryable. Delivery is at-least-once: no database can make
 an external Telegram send atomic with its commit. Coordinate UI/worker delivery
 per user; the version token prevents a stale send acknowledging a newer snooze.
 
-Acknowledgement and snooze apply to one occurrence, not its recurring series.
-Snooze hides all that occurrence's reminders for ten minutes. Pending lists also
+Acknowledgement and snooze apply to one alert, never future event-time alerts.
+Snooze hides that alert for ten minutes. Pending lists also
 include delivered-but-unacknowledged items. Event lists include upcoming events
 only, sorted by next EVENT time, never by reminder time, with at most 12 rows.
 """
@@ -53,6 +53,8 @@ class EventDetails:
     recurrence: str
     reminder_minutes: int
     next_fire_utc: dt.datetime | None
+    reminder_offsets: tuple[int, ...] = ()
+    source: str = "manual"
 
 
 @dataclass(frozen=True)
@@ -86,8 +88,8 @@ def _validate(title, local_datetime, timezone, recurrence, reminder_minutes, det
     title = title.strip()
     if not title or len(title) > 200:
         raise ValueError("title must contain 1..200 characters")
-    if len(detail) > 500:
-        raise ValueError("detail must contain at most 500 characters")
+    if len(detail) > 2500:
+        raise ValueError("detail must contain at most 2500 characters")
     if recurrence not in {"none", "daily", "weekly", "monthly"}:
         raise ValueError("unsupported recurrence")
     if (not isinstance(reminder_minutes, int) or isinstance(reminder_minutes, bool)
@@ -148,24 +150,28 @@ async def _details(session, event, now):
         None, _spec(event, zone), zone,
         after=_aware(now) - dt.timedelta(microseconds=1),
     )
-    offset = await session.scalar(
+    offsets = tuple(await session.scalars(
         select(Reminder.offset_minutes).where(Reminder.event_id == event.id)
-        .order_by(Reminder.offset_minutes, Reminder.id).limit(1)
-    )
+        .order_by(Reminder.offset_minutes, Reminder.id)
+    ))
+    offset = min(offsets, default=0)
     return EventDetails(
         id=event.id, user_id=event.user_id, title=event.title, detail=event.detail,
         local_datetime=_aware(event.first_fire_utc).astimezone(zone).replace(tzinfo=None),
         timezone=zone_name, recurrence=event.recurrence,
         reminder_minutes=-(offset or 0), next_fire_utc=_utc(fire) if fire else None,
+        reminder_offsets=offsets, source=event.source,
     )
 
 
 async def create_event(
     session: AsyncSession, user_id: int, *, title: str,
     local_datetime: dt.datetime, timezone: str, recurrence: str = "none",
-    reminder_minutes: int = 0, detail: str = "",
+    reminder_minutes: int = 10, detail: str = "",
+    advance_minutes: tuple[int, ...] | None = None,
 ) -> EventDetails:
-    """Create an event with one reminder; the owner User must already exist."""
+    """Create an event with an immutable at-time reminder and advance reminders."""
+    advances = _advances(advance_minutes, reminder_minutes)
     title, first = _validate(
         title, local_datetime, timezone, recurrence, reminder_minutes, detail
     )
@@ -182,7 +188,7 @@ async def create_event(
     await session.flush()
     session.add_all([
         EventSchedule(event_id=event.id, timezone=timezone),
-        Reminder(event_id=event.id, offset_minutes=-reminder_minutes),
+        *[Reminder(event_id=event.id, offset_minutes=offset) for offset in (0, *[-n for n in advances])],
     ])
     await session.flush()
     return await _details(session, event, _utc())
@@ -191,7 +197,8 @@ async def create_event(
 async def update_event(
     session: AsyncSession, user_id: int, event_id: int, *, title: str,
     local_datetime: dt.datetime, timezone: str, recurrence: str = "none",
-    reminder_minutes: int = 0, detail: str = "",
+    reminder_minutes: int = 10, detail: str = "",
+    advance_minutes: tuple[int, ...] | None = None,
 ) -> EventDetails | None:
     """Replace event input. Preserve acknowledged history and cosmetic-edit state.
 
@@ -205,6 +212,8 @@ async def update_event(
     title, first = _validate(
         title, local_datetime, timezone, recurrence, reminder_minutes, detail
     )
+    advances = _advances(advance_minutes, reminder_minutes)
+    wanted_offsets = {0, *[-n for n in advances]}
     zone_name = await _zone_name(session, event)
     reminders = list((await session.scalars(
         select(Reminder).where(Reminder.event_id == event_id).order_by(Reminder.id)
@@ -214,7 +223,7 @@ async def update_event(
         or event.recurrence != recurrence or zone_name != timezone
         or event.detail_weekday != (local_datetime.weekday() if recurrence == "weekly" else None)
         or event.detail_day != (local_datetime.day if recurrence == "monthly" else None)
-        or len(reminders) != 1 or reminders[0].offset_minutes != -reminder_minutes
+        or {r.offset_minutes for r in reminders} != wanted_offsets
     )
     event.title, event.detail = title, detail
     event.first_fire_utc = first
@@ -233,7 +242,7 @@ async def update_event(
             Occurrence.status.not_in(["acknowledged", "done"]),
         ))
         await session.execute(delete(Reminder).where(Reminder.event_id == event_id))
-        session.add(Reminder(event_id=event_id, offset_minutes=-reminder_minutes))
+        session.add_all([Reminder(event_id=event_id, offset_minutes=offset) for offset in wanted_offsets])
         schedule.collected_through = None
     await session.flush()
     return await _details(session, event, _utc())
@@ -291,11 +300,18 @@ async def _collect_event(session, event, now):
     reminders = list((await session.scalars(
         select(Reminder).where(Reminder.event_id == event.id)
     )).all())
-    if not reminders:
-        reminder = Reminder(event_id=event.id, offset_minutes=0)
+    offsets = {r.offset_minutes for r in reminders}
+    additions = []
+    if 0 not in offsets:
+        additions.append(0)
+    if not any(offset < 0 for offset in offsets):
+        additions.append(-10)
+    for offset in additions:
+        reminder = Reminder(event_id=event.id, offset_minutes=offset)
         session.add(reminder)
+        reminders.append(reminder)
+    if additions:
         await session.flush()
-        reminders = [reminder]
     # A reminder can become due while its EVENT is still in the future.
     lead = max(0, max(-reminder.offset_minutes for reminder in reminders))
     horizon = now + dt.timedelta(minutes=lead)
@@ -438,18 +454,22 @@ async def _owned_notification(session, user_id, notification_id):
 async def acknowledge(
     session: AsyncSession, user_id: int, notification_id: int,
 ) -> bool:
-    """Acknowledge all reminders for this occurrence, never the whole series."""
+    """Acknowledge this alert only; future alerts for the occurrence still fire."""
     item = await _owned_notification(session, user_id, notification_id)
     if item is None:
         return False
-    await session.execute(update(Notification).where(
+    # Acknowledging an advance reminder must never suppress the event-time alert.
+    item.acknowledged = True
+    item.snoozed_until = None
+    item.delivery_version += 1
+    await session.flush()
+    remaining = await session.scalar(select(Notification.id).where(
         Notification.occurrence_id == item.occurrence_id,
-        Notification.user_id == user_id,
-    ).values(acknowledged=True, snoozed_until=None,
-             delivery_version=Notification.delivery_version + 1))
-    await session.execute(update(Occurrence).where(
-        Occurrence.id == item.occurrence_id,
-    ).values(status="acknowledged"))
+        Notification.acknowledged.is_(False),
+    ).limit(1))
+    if remaining is None:
+        occurrence = await session.get(Occurrence, item.occurrence_id)
+        occurrence.status = "acknowledged"
     await session.flush()
     return True
 
@@ -457,15 +477,13 @@ async def acknowledge(
 async def snooze(
     session: AsyncSession, user_id: int, notification_id: int, now: dt.datetime,
 ) -> bool:
-    """Hide all this occurrence's reminders until now + exactly ten minutes."""
+    """Snooze this alert exactly ten minutes without moving future alerts."""
     item = await _owned_notification(session, user_id, notification_id)
     if item is None or item.acknowledged or item.arrived_at is None:
         return False
-    await session.execute(update(Notification).where(
-        Notification.occurrence_id == item.occurrence_id,
-        Notification.user_id == user_id, Notification.acknowledged.is_(False),
-    ).values(snoozed_until=_utc(now) + dt.timedelta(minutes=SNOOZE_MINUTES),
-             delivered=False, delivery_version=Notification.delivery_version + 1))
+    item.snoozed_until = _utc(now) + dt.timedelta(minutes=SNOOZE_MINUTES)
+    item.delivered = False
+    item.delivery_version += 1
     await session.flush()
     return True
 
@@ -501,3 +519,44 @@ async def save_chat_state(
     state.notification_message_id = notification_message_id
     await session.flush()
     return state
+
+
+def _advances(values, default=10):
+    values = tuple(values) if values is not None else (default or 10,)
+    if not 1 <= len(values) <= 4 or any(type(n) is not int or not 1 <= n <= 525600 for n in values):
+        raise ValueError("choose 1..4 advance reminders, each 1..525600 minutes")
+    return tuple(sorted(set(values)))
+
+
+async def patch_event(session, user_id, event_id, **changes):
+    """Change individual fields, retaining other values and original timezone."""
+    item = await get_event(session, user_id, event_id)
+    if item is None:
+        return None
+    if item.source == "google" and set(changes) - {"advance_minutes"}:
+        raise ValueError("Google event fields must be edited in Google Calendar")
+    if set(changes) <= {"title", "detail"}:
+        event = await _owned_event(session, user_id, event_id)
+        title = changes.get("title", item.title)
+        detail = changes.get("detail", item.detail)
+        _validate(title, item.local_datetime, item.timezone, item.recurrence, item.reminder_minutes, detail)
+        event.title, event.detail = title.strip(), detail
+        await session.flush()
+        return await get_event(session, user_id, event_id)
+    if set(changes) == {"advance_minutes"}:
+        advances = _advances(changes["advance_minutes"])
+        rows = list(await session.scalars(select(Reminder).where(Reminder.event_id == event_id)))
+        desired = {0, *[-n for n in advances]}
+        current = {r.offset_minutes for r in rows}
+        for row in rows:
+            if row.offset_minutes not in desired:
+                await session.delete(row)
+        for offset in desired - current:
+            session.add(Reminder(event_id=event_id, offset_minutes=offset))
+        await session.flush()
+        return await get_event(session, user_id, event_id)
+    data = dict(title=item.title, detail=item.detail, local_datetime=item.local_datetime,
+                timezone=item.timezone, recurrence=item.recurrence,
+                advance_minutes=tuple(-o for o in item.reminder_offsets if o < 0) or (10,))
+    data.update(changes)
+    return await update_event(session, user_id, event_id, **data)
